@@ -1,0 +1,4 @@
+numpy>=1.21.0
+ms_entropy>=1.5.0
+rdkit  # optional: for fingerprint-based chemical distances
+pytest>=7.0.0
