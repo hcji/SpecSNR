@@ -11,8 +11,8 @@ CASMI 三工具 (DeepMass / MetFrag / SIRIUS) 结果对比分析。
   - Top-1 相似度: top-1 SMILES vs 真实 SMILES 的 Tanimoto（rank=1 时为 1.0）
   - 汇总: R@1/3/5/10、MeanRank、MedianRank、MeanSNR、MedianSNR、MeanSim
 
-输入: data/CASMI/converted/{deepmass_1, metfrag_1, sirius_1}/challenge_N.csv
-      每个 challenge 一个候选 CSV（deepmass_1: 499 / metfrag_1: 494 / sirius_1: 415 个）
+输入: data/CASMI/converted/{deepmass_1, metfrag_r, sirius_1}/challenge_N.csv
+      每个 challenge 一个候选 CSV（deepmass_1: 499 / metfrag_r: 494 / sirius_1: 415 个）
 真值: data/CASMI/all_casmi.mgf（499 个 CASMI2022 谱图，COMPOUND_NAME=challenge_N）
 
 输出 (analysis/CASMI_InSilicon/):
@@ -56,7 +56,7 @@ CACHE_DIR = os.path.join(ANALYSIS_DIR, "_cache")
 TOOLS = [
     {"name": "DeepMass", "dir": "deepmass_1",
      "score_col": "Structure Score", "top1_col": "DeepMass_top1_structure_score"},
-    {"name": "MetFrag",  "dir": "metfrag_1",
+    {"name": "MetFrag",  "dir": "metfrag_r",
      "score_col": "Structure Score", "top1_col": "MetFrag_top1_structure_score"},
     {"name": "SIRIUS",   "dir": "sirius_1",
      "score_col": "Structure Score", "top1_col": "SIRIUS_top1_structure_score"},

@@ -51,15 +51,15 @@ T_BIN_LABELS = [f"[{T_BINS[i]:.1f}, {T_BINS[i+1]:.1f})"
                 for i in range(len(T_BINS) - 1)]
 
 # Methods to show (directory names, in display order)
-METHODS = ["deepmass_1", "metfrag_1", "sirius_1"]
+METHODS = ["deepmass_1", "metfrag_r", "sirius_1"]
 METHOD_LABELS = {
     "deepmass_1": "DeepMass 2.0",
-    "metfrag_1":  "MetFrag 2.5",
+    "metfrag_r":  "MetFrag 2.5",
     "sirius_1":   "SIRIUS 5.8",
 }
 METHOD_COLORS = {
     "deepmass_1": "#ff7f0e",
-    "metfrag_1":  "#d62728",
+    "metfrag_r":  "#d62728",
     "sirius_1":   "#8c564b",
 }
 
@@ -443,7 +443,7 @@ def main():
                   hspace=0.42, wspace=0.28)
 
     panel_labels = ["a", "b", "c", "d"]
-    panel_methods = ["deepmass_1", "metfrag_1", "sirius_1"]
+    panel_methods = ["deepmass_1", "metfrag_r", "sirius_1"]
 
     for idx, method in enumerate(panel_methods):
         row, col = divmod(idx, 2)

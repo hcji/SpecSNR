@@ -8,9 +8,11 @@ Fully automatic: reads CSV → processes → generates panels → stitches → e
 Adapted for 5 Da benchmark data.
 Styling parameters synced with figure_pipeline_2.py (Times New Roman, bold, etc.)
 
-Layout (v2):
-  Row 1:  Panel A (2 subplots: Score/SNR vs Accuracy)  |  Panel B (Stratified Accuracy)
-  Row 2:  Panel C (heatmap)  |  Panel D (ROC curve)  |  Panel E (Top-1 Similarity vs SNR)
+Layout (v6, 3×3):
+  Row 1:  Panel A (Score/SNR vs Accuracy)  |  Panel B (Score Quantile × SNR 分层)
+  Row 2:  Panel C (heatmap)  |  Panel D (SNR vs EM p 累积精度)  |  Panel E (ROC)
+  Row 3:  Panel F (示例1: EM 高置信但错)  |  Panel G (示例2: EM 低置信但 SNR 高且对)
+          |  Panel H (Top-1 Similarity vs SNR)
 """
 
 import os, warnings
@@ -53,7 +55,7 @@ CSV_PATH = os.path.join(os.path.dirname(__file__), "..", "analysis",
 OUT_DIR = os.path.join(os.path.dirname(__file__), "..", "analysis", "MassSpecGym_5Da")
 DPI = 600
 FIG_WIDTH = 17.5  # inches
-FIG_HEIGHT = 12.8  # Height set to 12.8 to stretch Panel B vertically for larger margins
+FIG_HEIGHT = 18.0  # 三行 3×3 布局（A|B / C|D|E / F|G|H）
 
 # Fixed color palette – same colors in every panel, legend order consistent
 PALETTE = {
@@ -137,9 +139,29 @@ def read_and_reshape(csv_path):
                 "similarity":   row[f"{m}_top1_similarity"],
                 "correct":      int(row[f"{m}_rank"] == 1),
                 "smiles":       row["smiles"],
+                "identifier":   row["compound_identifier"],
             })
 
     long_df = pd.DataFrame(records)
+
+    # Passatutto EM p-value（benchmark_5Da_em.csv，entropy 方法，按 identifier 合并）
+    em_csv = os.path.join(os.path.dirname(__file__), "..", "analysis",
+                          "MassSpecGym_Matching", "benchmark_5Da_em.csv")
+    if os.path.exists(em_csv):
+        em_df = pd.read_csv(em_csv, usecols=["compound_identifier",
+                                             "entropy_em_pvalue"])
+        em_df = em_df.rename(columns={"compound_identifier": "identifier"})
+        long_df = long_df.merge(em_df, on="identifier", how="left")
+        n_em = long_df["entropy_em_pvalue"].notna().sum()
+        print(f"  Merged Passatutto EM p-value: {n_em} rows "
+              f"(benchmark_5Da_em.csv)")
+        # −log10(p)：越大越显著（单调变换不改变单特征 ROC，但 LR 数值更稳）
+        long_df["em_plot"] = -np.log10(long_df["entropy_em_pvalue"])
+        long_df.loc[long_df["entropy_em_pvalue"].isna(), "em_plot"] = np.nan
+    else:
+        print("  WARNING: benchmark_5Da_em.csv not found — "
+              "Passatutto EM line will be skipped.")
+        long_df["em_plot"] = np.nan
 
     # Derived columns
     long_df["rank_plot"] = np.log10(long_df["rank"])
@@ -177,11 +199,11 @@ def read_and_reshape(csv_path):
 
 
 # =============================================================================
-# 3. Helper: panel label (No-op to remove A-E lettering)
+# 3. Helper: panel label (No-op — 图中不显示字母)
 # =============================================================================
 
-def label_panel(ax, letter, x=-0.15, y=1.10):
-    """No-op to remove panel letters A-E as requested."""
+def label_panel(ax, letter, x=-0.12, y=1.05):
+    """不绘制面板字母（所有 panel label 已按要求移除）。"""
     pass
 
 
@@ -199,27 +221,37 @@ def _format_p_val(p_val):
 
 
 # =============================================================================
-# 5. Panel B – Accuracy Stratified by SNR with counts, significance, residual inset
+# 5. Panel B – Accuracy Stratified by Significance (SNR | Passatutto EM 双版)
+# =============================================================================
+
+# =============================================================================
+# 5. Panel B - S3NR vs Passatutto EM: 5 Da top-1 accuracy threshold comparison
+# =============================================================================
+#
+# Old EM-stratified version removed: EM p is a monotone transform of the match
+# score, so stratifying score-quantiles by EM p degenerates into stratifying
+# by score and is not an independent comparison.
+# Replacement: compare the two significance measures directly on
+# "threshold selection -> top-1 accuracy":
+#   cumulative accuracy curve: x = fraction of queries selected (most
+#   significant first), y = top-1 accuracy of the selected set;
+#   curves: S3NR (red), Passatutto EM p (orange), Score baseline (blue);
+#   grey dashed = overall accuracy. Inset table lists key thresholds.
+
+# =============================================================================
+# 5. Panel B – 原版恢复：Accuracy Stratified by SNR（含计数表与残差 inset）
 # =============================================================================
 
 SNR_TIER_COLORS = {"High SNR": "#d62728", "Mid SNR": "#7f7f7f", "Low SNR": "#1f77b4"}
 
 
-def panel_b_stratified(long_df, methods):
-    """Accuracy across Score Quantiles × SNR tertiles, with numeric labels,
-    count+significance table, residual rank inset, and SNR-range legend."""
-
-    fig = plt.figure(figsize=(5.7, 5.2))
-    gsB = GridSpec(2, 1, figure=fig, height_ratios=[2.7, 1.0], hspace=0.32,
-                   left=0.12, right=0.95, bottom=0.12, top=0.90)
-    ax = fig.add_subplot(gsB[0])
-    ax_tbl = fig.add_subplot(gsB[1])
-    ax_tbl.axis("off")
-
-    sub = long_df.dropna(subset=["score_quantile", "correct", "snr_tertile", "rank_plot"])
+def _b_side_snr(ax, ax_tbl, long_df):
+    """原 Panel B：Score Quantile × SNR 三分组的 Accuracy 分层 + 数值标注 +
+    计数/显著性表 + 残差 inset（独立与拼接图共用）。"""
+    sub = long_df.dropna(subset=["score_quantile", "correct",
+                                 "snr_tertile", "rank_plot"]).copy()
     if sub.empty:
-        fig.tight_layout()
-        return fig
+        return
 
     quants = sorted(sub["score_quantile"].unique())
     tiers = ["High SNR", "Mid SNR", "Low SNR"]
@@ -230,13 +262,9 @@ def panel_b_stratified(long_df, methods):
         snr_ranges[tier] = (t_vals.min(), t_vals.max())
 
     counts_table = {tier: [] for tier in tiers}
-    accs_table   = {tier: [] for tier in tiers}
-    sig_table    = []
-
+    sig_table = []
     for tier in tiers:
-        accs = []
-        cis_low = []
-        cis_high = []
+        accs, cl, ch = [], [], []
         for q in quants:
             sq = sub[(sub["score_quantile"] == q) & (sub["snr_tertile"] == tier)]
             counts_table[tier].append(len(sq))
@@ -244,70 +272,56 @@ def panel_b_stratified(long_df, methods):
                 vals = sq["correct"].values
                 acc = vals.mean()
                 accs.append(acc * 100)
-                accs_table[tier].append(acc * 100)
                 boot = np.random.choice(vals, size=(500, len(vals)), replace=True)
                 bm = boot.mean(axis=1)
-                cis_low.append(np.percentile(bm, 2.5) * 100)
-                cis_high.append(np.percentile(bm, 97.5) * 100)
+                cl.append(np.percentile(bm, 2.5) * 100)
+                ch.append(np.percentile(bm, 97.5) * 100)
             elif len(sq) == 1:
                 v = sq["correct"].values[0] * 100
-                accs.append(v); accs_table[tier].append(v)
-                cis_low.append(v); cis_high.append(v)
+                accs.append(v); cl.append(v); ch.append(v)
             else:
-                accs.append(np.nan); accs_table[tier].append(np.nan)
-                cis_low.append(np.nan); cis_high.append(np.nan)
+                accs.append(np.nan); cl.append(np.nan); ch.append(np.nan)
 
         accs_arr = np.array(accs)
         mask = ~np.isnan(accs_arr)
         if mask.sum() >= 2:
             lo, hi = snr_ranges[tier]
-            label = f"{tier} (SNR {lo:.1f}–{hi:.1f})"
+            label = f"{tier} (SNR {lo:.1f}-{hi:.1f})"
             ax.plot(np.array(quants)[mask], accs_arr[mask],
-                    color=SNR_TIER_COLORS[tier], linewidth=2, marker="o", markersize=6,
-                    label=label)
+                    color=SNR_TIER_COLORS[tier], linewidth=2, marker="o",
+                    markersize=6, label=label)
             ax.fill_between(np.array(quants)[mask],
-                            np.array(cis_low)[mask], np.array(cis_high)[mask],
+                            np.array(cl)[mask], np.array(ch)[mask],
                             color=SNR_TIER_COLORS[tier], alpha=0.15)
-            
-            # Dynamic coordinate-aware label offsets (preventing ALL overlaps at Q1 & Q10)
             for qi, a in zip(np.array(quants)[mask], accs_arr[mask]):
                 if tier == "High SNR":
-                    xytext = (0, 8)
-                    va = "bottom"
+                    xytext, va = (0, 8), "bottom"
                 elif tier == "Mid SNR":
-                    if qi <= 4:
-                        xytext = (0, 8)
-                        va = "bottom"
-                    else:
-                        xytext = (0, -8)
-                        va = "top"
-                elif tier == "Low SNR":
-                    if qi <= 8:
-                        xytext = (0, 8)
-                        va = "bottom"
-                    else:
-                        xytext = (0, -14)
-                        va = "top"
-
+                    xytext, va = ((0, 8) if qi <= 4 else (0, -8),
+                                  "bottom" if qi <= 4 else "top")
+                else:
+                    xytext, va = ((0, 8) if qi <= 8 else (0, -14),
+                                  "bottom" if qi <= 8 else "top")
                 ax.annotate(f"{a:.1f}", (qi, a), textcoords="offset points",
-                            xytext=xytext, fontsize=8.5, ha="center", va=va, 
-                            color=SNR_TIER_COLORS[tier], fontweight="bold", 
+                            xytext=xytext, fontsize=8.5, ha="center", va=va,
+                            color=SNR_TIER_COLORS[tier], fontweight="bold",
                             family="Times New Roman")
 
     for q in quants:
-        sq_high = sub[(sub["score_quantile"] == q) & (sub["snr_tertile"] == "High SNR")]
-        sq_low  = sub[(sub["score_quantile"] == q) & (sub["snr_tertile"] == "Low SNR")]
+        sq_high = sub[(sub["score_quantile"] == q) &
+                      (sub["snr_tertile"] == "High SNR")]
+        sq_low = sub[(sub["score_quantile"] == q) &
+                     (sub["snr_tertile"] == "Low SNR")]
         if len(sq_high) > 1 and len(sq_low) > 1:
-            h_vals = sq_high["correct"].values
-            l_vals = sq_low["correct"].values
-            # Welch's t-test for exact continuous p-values instead of bootstrap 0.00
-            _, p_val = stats.ttest_ind(h_vals, l_vals, equal_var=False)
+            _, p_val = stats.ttest_ind(sq_high["correct"].values,
+                                       sq_low["correct"].values,
+                                       equal_var=False)
             sig_table.append(_format_p_val(p_val))
         else:
             sig_table.append("")
 
     tbl_data = []
-    row_lbls = []  
+    row_lbls = []
     for tier in tiers:
         row_lbls.append(tier.split()[0])
         tbl_data.append([str(c) for c in counts_table[tier]])
@@ -316,8 +330,7 @@ def panel_b_stratified(long_df, methods):
 
     table = ax_tbl.table(cellText=tbl_data, rowLabels=row_lbls,
                          loc="center", cellLoc="center")
-    style_table(table)  
-    
+    style_table(table)
     n_cols = len(tbl_data[0])
     for i, tier in enumerate(tiers):
         for j in range(n_cols):
@@ -325,29 +338,95 @@ def panel_b_stratified(long_df, methods):
                 table[i, j].set_facecolor(SNR_TIER_COLORS[tier])
                 table[i, j].set_alpha(0.12)
 
-    # Axis labels fontsize: 10 → 12
     ax.set_xlabel("Score Quantile", fontsize=13, fontweight="bold")
     ax.set_ylabel("Accuracy (%)", fontsize=13, fontweight="bold")
     ax.set_xticks(quants)
     ax.set_xticklabels([f"Q{f}" for f in quants], fontsize=10, fontweight="bold")
     ax.spines["top"].set_visible(False)
     ax.spines["right"].set_visible(False)
-    
-    ax.legend(loc="upper center", bbox_to_anchor=(0.46, -0.13), ncol=3, fontsize=9, frameon=True,
-              facecolor="white", edgecolor="#cccccc", framealpha=0.85)
+    ax.legend(loc="upper center", bbox_to_anchor=(0.46, -0.13), ncol=3,
+              fontsize=9, frameon=True, facecolor="white",
+              edgecolor="#cccccc", framealpha=0.85)
 
-    label_panel(ax, "B")
     ax_res = inset_axes(ax, width="100%", height="100%",
                         bbox_to_anchor=(0.60, 0.15, 0.35, 0.24),
-                        bbox_transform=ax.transAxes,
-                        borderpad=0)
+                        bbox_transform=ax.transAxes, borderpad=0)
     _draw_residual_rank(ax_res, sub)
+
+
+def panel_b_stratified(long_df, methods):
+    """Panel B（原版）：Accuracy Stratified by SNR + table + residual inset。"""
+    fig = plt.figure(figsize=(5.7, 5.2))
+    gsB = GridSpec(2, 1, figure=fig, height_ratios=[2.7, 1.0], hspace=0.32,
+                   left=0.12, right=0.95, bottom=0.12, top=0.90)
+    ax = fig.add_subplot(gsB[0])
+    ax_tbl = fig.add_subplot(gsB[1])
+    ax_tbl.axis("off")
+    _b_side_snr(ax, ax_tbl, long_df)
+    label_panel(ax, "B")
     return fig
 
 
-def _draw_residual_rank(ax, sub):
-    """Inset: Residual Rank (unexplained by Score) vs SNR."""
-    sub2 = sub.dropna(subset=["match_score", "rank_plot", "snr_plot"]).copy()
+# =============================================================================
+# Panel F – SNR vs Passatutto EM p：5 Da top-1 正确率累积精度曲线（新 panel）
+# =============================================================================
+
+SIG_CURVE_COLORS = {"SNR": "#d62728", "EM p": "#ff7f0e"}
+
+
+def _draw_panel_f(ax, long_df, min_frac=0.05):
+    """累积精度曲线：x = 按显著性从高到低选中的 query 比例，y = 选中集
+    top-1 正确率。曲线：SNR（红）、Passatutto EM p（橙）；灰虚线 = 全体
+    正确率。无 Score 线、无阈值表、无 title；x 轴从 min_frac 起——去掉
+    最左侧样本量过少导致的 EM accuracy 反常段（如 p<=5e-5 仅 20 个 query
+    的 65% 低点）。"""
+    sub = long_df[long_df["method"] == "entropy"].copy()
+    if len(sub) < 100:
+        return
+    y_all = sub["correct"].values.astype(float)
+    acc_all = float(y_all.mean())
+
+    def cumulative(vals, lower_better):
+        m = ~np.isnan(vals)
+        v, y = vals[m], y_all[m]
+        order = np.argsort(v) if lower_better else np.argsort(-v)
+        y_s = y[order]
+        n = len(y_s)
+        fracs = np.linspace(1 / n, 1.0, 200)
+        ks = np.maximum(1, (fracs * n).astype(int))
+        return fracs, np.array([y_s[:k].mean() for k in ks])
+
+    for name, vals, lb in [("SNR", sub["snr"].values, False),
+                           ("EM p", sub["entropy_em_pvalue"].values, True)]:
+        fracs, accs = cumulative(vals, lb)
+        mask = fracs >= min_frac
+        ax.plot(fracs[mask], accs[mask], color=SIG_CURVE_COLORS[name],
+                linewidth=2.2, label=name)
+    ax.axhline(acc_all, color="grey", linewidth=1.0, linestyle="--",
+               label=f"Overall ({acc_all:.1%})")
+    ax.set_xlabel("Fraction of queries selected "
+                  "(most significant first)", fontsize=12, fontweight="bold")
+    ax.set_ylabel("Top-1 Accuracy", fontsize=12, fontweight="bold")
+    ax.set_xlim(min_frac, 1.0)
+    ax.set_ylim(0.55, 1.0)
+    ax.legend(loc="lower left", fontsize=10, frameon=True,
+              facecolor="white", edgecolor="#cccccc", framealpha=0.85)
+    ax.spines["top"].set_visible(False)
+    ax.spines["right"].set_visible(False)
+
+
+def panel_f_curves(long_df):
+    """Panel D（新标签）：SNR vs Passatutto EM p 的 5 Da top-1 正确率累积曲线。"""
+    fig, ax = plt.subplots(figsize=(5.7, 4.6))
+    fig.subplots_adjust(left=0.10, right=0.95, bottom=0.12, top=0.90)
+    _draw_panel_f(ax, long_df)
+    label_panel(ax, "D")
+    return fig
+
+
+def _draw_residual_rank(ax, sub, x_col="snr_plot", xlabel="log10(1+SNR)"):
+    """Inset: Residual Rank (unexplained by Score) vs significance (SNR 或 EM)。"""
+    sub2 = sub.dropna(subset=["match_score", "rank_plot", x_col]).copy()
     if len(sub2) < 50:
         return
 
@@ -358,15 +437,15 @@ def _draw_residual_rank(ax, sub):
     sub2["residual"] = y - sub2["expected_rank"]
 
     try:
-        sub2["snr_bin"] = pd.qcut(sub2["snr_plot"], 20, labels=False, duplicates="drop")
+        sub2["sig_bin"] = pd.qcut(sub2[x_col], 20, labels=False, duplicates="drop")
     except Exception:
         return
 
-    bins = sorted(sub2["snr_bin"].unique())
+    bins = sorted(sub2["sig_bin"].unique())
     centers, means_res, cl, ch = [], [], [], []
     for b in bins:
-        bd = sub2[sub2["snr_bin"] == b]
-        centers.append(bd["snr_plot"].mean())
+        bd = sub2[sub2["sig_bin"] == b]
+        centers.append(bd[x_col].mean())
         rv = bd["residual"].values
         means_res.append(np.mean(rv))
         if len(rv) > 1:
@@ -381,21 +460,18 @@ def _draw_residual_rank(ax, sub):
     ax.fill_between(centers, cl, ch, color="#333333", alpha=0.15)
     ax.axhline(y=0, color="grey", linewidth=0.6, linestyle="--")
 
-    rho, pv = stats.spearmanr(sub2["snr_plot"], sub2["residual"])
+    rho, pv = stats.spearmanr(sub2[x_col], sub2["residual"])
     p_str = f"P = {pv:.2e}" if pv > 0 else "P < 1e-300"
-    ax.set_title(f"ρ = {rho:+.3f}   {p_str}", fontsize=10.0, loc="center", pad=1,
-                 color="black", fontweight="bold", family="Times New Roman")
+    ax.set_title(f"ρ = {rho:+.3f}   {p_str}", fontsize=10.0, loc="center",
+                 pad=1, color="black", fontweight="bold",
+                 family="Times New Roman")
 
-    ax.set_xlabel("log10(1+SNR)", fontsize=10.0, fontweight="bold")
+    ax.set_xlabel(xlabel, fontsize=10.0, fontweight="bold")
     ax.set_ylabel("Residual", fontsize=10.0, fontweight="bold")
     ax.tick_params(labelsize=9)
     ax.spines["top"].set_visible(False)
     ax.spines["right"].set_visible(False)
 
-
-# =============================================================================
-# 6. Panel C – Heatmap (Colorbar fixed via GridSpec partitioning)
-# =============================================================================
 
 def panel_c_heatmap(long_df, methods):
     """Q1-Q10 heatmap: Match Score vs SNR quantile, colored by Top-1 Accuracy."""
@@ -469,6 +545,24 @@ def panel_c_heatmap(long_df, methods):
 # 7. Panel D – ROC Curve (Standalone, with inset table)
 # =============================================================================
 
+# 3 条 ROC 曲线的预测变量与配色（顺序 = 图例顺序）
+ROC_PREDICTORS = [
+    ("Score Only",      ["match_score"],            "#1f77b4"),
+    ("SNR Only",        ["snr_plot"],               "#2ca02c"),
+    ("Score + SNR",     ["match_score", "snr_plot"], "#d62728"),
+]
+
+
+def _roc_metrics(y_true, y_prob):
+    """单个预测变量的 ROC 相关指标。"""
+    return {
+        "auc":   roc_auc_score(y_true, y_prob),
+        "pr":    average_precision_score(y_true, y_prob),
+        "brier": brier_score_loss(y_true, y_prob),
+        "ll":    log_loss(y_true, y_prob),
+    }
+
+
 def _run_lr_cv(X, y, n_splits=5, seed=42):
     """5-fold stratified CV with LogisticRegression. Returns pooled y_true, y_pred_prob."""
     skf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=seed)
@@ -517,8 +611,71 @@ def _bootstrap_roc(y_true, y_prob, n_boot=200, seed=42):
     return base_fpr, tprs, mean_tpr, ci_lo, ci_hi
 
 
+def _draw_panel_d(ax, sub, draw_table=True):
+    """Panel D 核心绘图：Score Only / SNR Only / Passatutto EM / Score+SNR 四条
+    ROC 曲线（5-fold CV 逻辑回归）+ 95% bootstrap CI + 指标表。"""
+    if len(sub) < 100:
+        return
+
+    y = sub["correct"].values
+    results = {}
+    for name, feats, color in ROC_PREDICTORS:
+        X = sub[feats].values
+        if np.isnan(X).any():
+            continue
+        yt, yp = _run_lr_cv(X, y)
+        results[name] = (color, yt, yp, _roc_metrics(yt, yp))
+
+    ax.plot([0, 1], [0, 1], "--", color="grey", linewidth=0.8, label="Chance")
+    for name, (color, yt, yp, m) in results.items():
+        fpr, _, tpr_mean, tpr_lo, tpr_hi = _bootstrap_roc(yt, yp)
+        ax.fill_between(fpr, tpr_lo, tpr_hi, color=color, alpha=0.15)
+        ax.plot(fpr, tpr_mean, color=color, linewidth=2,
+                label=f"{name} (AUC={m['auc']:.3f})")
+
+    # Axis labels fontsize: 10 → 12
+    ax.set_xlabel("False Positive Rate", fontsize=13, fontweight="bold")
+    ax.set_ylabel("True Positive Rate", fontsize=13, fontweight="bold")
+
+    ax.legend(loc="upper left", bbox_to_anchor=(0.02, 0.99), ncol=1,
+              fontsize=9, frameon=True, facecolor="white",
+              edgecolor="#cccccc", framealpha=0.85)
+    ax.spines["top"].set_visible(False)
+    ax.spines["right"].set_visible(False)
+
+    if not draw_table:
+        return
+
+    # Inset table（右下侧，Metric × 3 个预测变量）
+    ax_tbl = inset_axes(ax, width="100%", height="100%",
+                        bbox_to_anchor=(0.50, 0.01, 0.48, 0.42),
+                        bbox_transform=ax.transAxes,
+                        borderpad=0)
+    ax_tbl.axis("off")
+
+    col_labels = ["Metric", "Score", "SNR", "Score+SNR"]
+    metrics_rows = [
+        ("ROC AUC", "auc", "{:.4f}"),
+        ("PR AUC",  "pr",  "{:.4f}"),
+        ("Brier",   "brier", "{:.4f}"),
+        ("LogLoss", "ll",  "{:.4f}"),
+    ]
+    tbl_data = []
+    for name, key, fmt in metrics_rows:
+        row = [name]
+        for pred_name, (color, yt, yp, m) in results.items():
+            row.append(fmt.format(m[key]))
+        tbl_data.append(row)
+
+    table = ax_tbl.table(cellText=tbl_data, colLabels=col_labels, loc="center",
+                         cellLoc="center")
+    style_table(table, row_height=0.14)
+    for j in range(len(col_labels)):
+        table[0, j].set_facecolor("#e0e0e0")
+
+
 def panel_d_roc(long_df, methods):
-    """ROC Curve (Standalone): Legend shifted upwards slightly to avoid overlaps."""
+    """ROC Curve (Standalone): Score vs SNR vs Score+SNR."""
     fig, ax_roc = plt.subplots(figsize=(5.7, 4.2))
     fig.subplots_adjust(left=0.10, right=0.95, bottom=0.12, top=0.90)
 
@@ -528,81 +685,8 @@ def panel_d_roc(long_df, methods):
         fig.tight_layout()
         return fig
 
-    X_score = sub[["match_score"]].values
-    X_both  = sub[["match_score", "snr_plot"]].values
-    y = sub["correct"].values
-
-    y_true_1, y_prob_1 = _run_lr_cv(X_score, y)
-    y_true_2, y_prob_2 = _run_lr_cv(X_both, y)
-
-    auc1  = roc_auc_score(y_true_1, y_prob_1)
-    auc2  = roc_auc_score(y_true_2, y_prob_2)
-    pr1   = average_precision_score(y_true_1, y_prob_1)
-    pr2   = average_precision_score(y_true_2, y_prob_2)
-    brier1 = brier_score_loss(y_true_1, y_prob_1)
-    brier2 = brier_score_loss(y_true_2, y_prob_2)
-    ll1    = log_loss(y_true_1, y_prob_1)
-    ll2    = log_loss(y_true_2, y_prob_2)
-
-    fpr1, _, tpr1_mean, tpr1_lo, tpr1_hi = _bootstrap_roc(y_true_1, y_prob_1)
-    fpr2, _, tpr2_mean, tpr2_lo, tpr2_hi = _bootstrap_roc(y_true_2, y_prob_2)
-
-    ax_roc.plot([0, 1], [0, 1], "--", color="grey", linewidth=0.8, label="Chance")
-    ax_roc.fill_between(fpr1, tpr1_lo, tpr1_hi, color="#1f77b4", alpha=0.15)
-    ax_roc.plot(fpr1, tpr1_mean, color="#1f77b4", linewidth=2, label=f"Score Only (AUC={auc1:.3f})")
-    ax_roc.fill_between(fpr2, tpr2_lo, tpr2_hi, color="#d62728", alpha=0.15)
-    ax_roc.plot(fpr2, tpr2_mean, color="#d62728", linewidth=2, label=f"Score + SNR (AUC={auc2:.3f})")
-
-    # Axis labels fontsize: 10 → 12
-    ax_roc.set_xlabel("False Positive Rate", fontsize=13, fontweight="bold")
-    ax_roc.set_ylabel("True Positive Rate", fontsize=13, fontweight="bold")
-    
-    ax_roc.legend(loc="lower right", bbox_to_anchor=(0.98, 0.35), ncol=1, fontsize=9, frameon=True,
-                  facecolor="white", edgecolor="#cccccc", framealpha=0.85)
-    ax_roc.spines["top"].set_visible(False)
-    ax_roc.spines["right"].set_visible(False)
-
-    # Inset table (shifted downwards)
-    ax_tbl = inset_axes(ax_roc, width="100%", height="100%",
-                        bbox_to_anchor=(0.48, 0.01, 0.50, 0.40),
-                        bbox_transform=ax_roc.transAxes,
-                        borderpad=0)
-    ax_tbl.axis("off")
-
-    def _fmt_improvement(v1, v2, lb):
-        if lb:
-            pct = (v2 - v1) / abs(v1) * 100 if abs(v1) > 1e-10 else 0
-            sign = "+" if pct > 0 else ""
-            return f"{sign}{pct:.1f}%", "green" if pct < 0 else "red"
-        else:
-            diff = v2 - v1
-            sign = "+" if diff > 0 else ""
-            return f"{sign}{diff:.3f}", "green" if diff > 0 else "red"
-
-    metrics = [
-        ("ROC AUC",   auc1,  auc2,  False),
-        ("PR AUC",    pr1,   pr2,   False),
-        ("Brier Score", brier1, brier2, True),
-        ("Log Loss",  ll1,   ll2,   True),
-    ]
-
-    tbl_data = []
-    for name, v1, v2, lb in metrics:
-        imp, col = _fmt_improvement(v1, v2, lb)
-        tbl_data.append([name, f"{v1:.4f}", f"{v2:.4f}", imp])
-
-    col_labels = ["Metric", "Score", "Score+SNR", "Δ"]
-    table = ax_tbl.table(cellText=tbl_data, colLabels=col_labels, loc="center",
-                         cellLoc="center")
-    style_table(table, row_height=0.13)  
-    for j in range(len(col_labels)):
-        table[0, j].set_facecolor("#e0e0e0")
-    for i, (name, v1, v2, lb) in enumerate(metrics):
-        imp, col = _fmt_improvement(v1, v2, lb)
-        cell = table[i+1, 3]
-        cell.get_text().set_color(col)
-
-    label_panel(ax_roc, "D")
+    _draw_panel_d(ax_roc, sub, draw_table=True)
+    label_panel(ax_roc, "E")
     return fig
 
 
@@ -663,7 +747,7 @@ def panel_e_scatter(long_df, methods):
     
     ax.legend(loc="upper left", bbox_to_anchor=(0.02, 1.04), ncol=1, fontsize=10.0, frameon=True,
                facecolor="white", edgecolor="#cccccc", framealpha=0.85)
-    label_panel(ax, "E")
+    label_panel(ax, "H")
 
     return fig
 
@@ -755,33 +839,24 @@ def save_panel(fig, name):
 
 
 def export_individual_panels(long_df, methods):
-    """Export each individual panel as separate SVG and TIF."""
+    """Export each individual panel (A-H, 按出现顺序) as separate SVG and TIF."""
     panels = {}
+    ex1, ex2 = _load_examples()
 
-    figA = panel_a_individual(long_df, methods)
-    panels["A"] = figA
-    save_panel(figA, "A")
-    plt.close(figA)
+    def do(name, fig):
+        panels[name] = fig
+        save_panel(fig, name)
+        plt.close(fig)
 
-    figB = panel_b_stratified(long_df, methods)
-    panels["B"] = figB
-    save_panel(figB, "B")
-    plt.close(figB)
-
-    figC = panel_c_heatmap(long_df, methods)
-    panels["C"] = figC
-    save_panel(figC, "C")
-    plt.close(figC)
-
-    figD = panel_d_roc(long_df, methods)
-    panels["D"] = figD
-    save_panel(figD, "D")
-    plt.close(figD)
-
-    figE = panel_e_scatter(long_df, methods)
-    panels["E"] = figE
-    save_panel(figE, "E")
-    plt.close(figE)
+    do("A", panel_a_individual(long_df, methods))
+    do("B", panel_b_stratified(long_df, methods))
+    do("C", panel_c_heatmap(long_df, methods))
+    do("D", panel_f_curves(long_df))
+    do("E", panel_d_roc(long_df, methods))
+    if ex1 is not None:
+        do("F", panel_example(ex1, "F"))
+        do("G", panel_example(ex2, "G"))
+    do("H", panel_e_scatter(long_df, methods))
 
     return panels
 
@@ -859,7 +934,8 @@ def _plot_accuracy_quantile(ax, long_df, methods, q_col, raw_col, xlabel, calib_
 
 
 def _draw_calibration(ax_ins, sub, q_col, raw_col, label, x_col=None, title="Calibration"):
-    """Draw calibration plot: Observed Accuracy vs Normalized Confidence, with y=x."""
+    """Draw calibration plot: Observed Accuracy vs Normalized Confidence
+    (scatter points only; no fit curve, no y=x diagonal)."""
     if x_col is None:
         x_col = raw_col
 
@@ -881,7 +957,6 @@ def _draw_calibration(ax_ins, sub, q_col, raw_col, label, x_col=None, title="Cal
         conf_norm = np.zeros_like(confs)
 
     ax_ins.plot(conf_norm, accs, "o", color="#333333", markersize=4)
-    ax_ins.plot([0, 1], [0, 1], "--", color="grey", linewidth=0.8)
     ax_ins.set_xlim(-0.05, 1.05)
     ax_ins.set_ylim(-0.05, 1.05)
     ax_ins.set_xlabel(label, fontsize=10.0, fontweight="bold")
@@ -893,16 +968,216 @@ def _draw_calibration(ax_ins, sub, q_col, raw_col, label, x_col=None, title="Cal
 
 
 # =============================================================================
+# 10.5 示例面板（Panel F/G）：EM 高置信但错 vs EM 低置信但 SNR 高且对
+# =============================================================================
+
+EXAMPLES_NPZ = os.path.join(os.path.dirname(__file__), "..", "analysis",
+                            "MassSpecGym_Matching", "examples_5Da.npz")
+
+
+def _load_examples():
+    """载入两个示例（prepare_examples.py 导出）；缺文件返回 None。"""
+    if not os.path.exists(EXAMPLES_NPZ):
+        print(f"  WARNING: {EXAMPLES_NPZ} not found — example panels skipped.")
+        return None, None
+    z = np.load(EXAMPLES_NPZ, allow_pickle=True)
+
+    def ex(p):
+        structs = [{"smiles": str(sm), "sik": str(sk), "rank": int(rk),
+                    "rank_end": int(re_), "role": str(rl)}
+                   for sm, sk, rk, re_, rl in
+                   zip(z[f"{p}_s_smiles"], z[f"{p}_s_sik"], z[f"{p}_s_rank"],
+                       z[f"{p}_s_rank_end"], z[f"{p}_s_role"])]
+        return {
+            "fid": str(z[f"{p}_fid"][0]),
+            "pmz": float(z[f"{p}_pmz"][0]),
+            "adduct": str(z[f"{p}_adduct"][0]),
+            "q_mz": z[f"{p}_q_mz"], "q_int": z[f"{p}_q_int"],
+            "t_mz": z[f"{p}_t_mz"], "t_int": z[f"{p}_t_int"],
+            "matched": z[f"{p}_matched"], "top15": z[f"{p}_top15"],
+            "decoy": z[f"{p}_decoy"],
+            "snr": float(z[f"{p}_snr"][0]),
+            "em_p": float(z[f"{p}_em_p"][0]),
+            "rank": int(z[f"{p}_rank"][0]),
+            "margin": float(z[f"{p}_margin"][0]),
+            "top1": float(z[f"{p}_top1"][0]),
+            "structs": structs,
+        }
+
+    null = {"shape": float(z["null_shape"][0]),
+            "scale": float(z["null_scale"][0]),
+            "shift": float(z["null_shift"][0])}
+    e1, e2 = ex("ex1"), ex("ex2")
+    for e in (e1, e2):
+        e["null"] = null
+    return e1, e2
+
+
+def _render_mol(smiles, size=(300, 220)):
+    """RDKit 渲染 SMILES → RGB numpy 数组（失败返回 None）。"""
+    try:
+        from rdkit import Chem
+        from rdkit.Chem.Draw import rdMolDraw2D
+        from PIL import Image
+        import io
+        mol = Chem.MolFromSmiles(smiles)
+        if mol is None:
+            return None
+        d = rdMolDraw2D.MolDraw2DCairo(size[0], size[1])
+        rdMolDraw2D.PrepareAndDrawMolecule(d, mol)
+        d.FinishDrawing()
+        img = Image.open(io.BytesIO(d.GetDrawingText()))
+        return np.array(img.convert("RGB"))
+    except Exception:
+        return None
+
+
+def _draw_em_null(ax, ex):
+    """EM null 尾部可视化（替代 decoy 直方图——decoy 可能几乎不匹配，
+    无法展示 EM 判定的依据）：
+      曲线 p(s) = P(null ≥ s)（全局拟合 null 的尾部概率，log-y），
+      top-1 分数竖线 + 尾部阴影（= p-value），decoy 分数 rug 沿底轴。
+    F 中 decoy rug 靠近 top-1 → 尾部极小 → EM 判高置信；
+    G 中 decoy rug 集中在 0、top-1 位于 ~5% 尾部 → EM 判不显著。"""
+    from scipy.stats import gamma
+    n = ex["null"]
+    shape, scale, shift = n["shape"], n["scale"], n["shift"]
+    borders = 1e-4
+    s_grid = np.linspace(0.0, 1.0, 400)
+    maxb = 1.0 + shift + borders          # 分数上界近似（分数 ≤ 1）
+    cdf_maxb = gamma.cdf(maxb, a=shape, scale=scale)
+    p_s = (cdf_maxb - gamma.cdf(s_grid + shift, a=shape, scale=scale)) / cdf_maxb
+
+    top1 = ex["top1"]
+    p_top1 = ex["em_p"]
+    ax.plot(s_grid, p_s, color="#ff7f0e", linewidth=2)
+    tail = s_grid >= top1
+    ax.fill_between(s_grid[tail], 1e-8, p_s[tail], color="#ff7f0e", alpha=0.25)
+    ax.axvline(top1, color="#d62728", linewidth=0.9, linestyle="--")
+    # p 标注：位于 top-1 右侧、曲线之上的空白处（不与曲线/线重叠）
+    ax.text(top1 + 0.012, min(1.0, p_top1 * 5),
+            f"p = {ex['em_p']:.2e}", fontsize=8.5, fontweight="bold",
+            color="#d62728", va="bottom")
+
+    ax.set_xlim(0, 1)
+    ax.set_ylim(1e-7, 1.1)
+    ax.set_yscale("log")
+    ax.set_xlabel("Entropy score", fontsize=9, fontweight="bold")
+    ax.set_ylabel("P(null \u2265 score)", fontsize=9, fontweight="bold")
+    ax.tick_params(labelsize=8)
+    ax.spines["top"].set_visible(False)
+    ax.spines["right"].set_visible(False)
+
+
+def _draw_example(fig, gs_ex, ex, letter):
+    """单个示例面板：镜像谱（上，无文字）+ 候选分数 + EM null 尾部（中）+
+    结构图对比（下）。"""
+
+    ax_spec = fig.add_subplot(gs_ex[0, :])
+    ax_sc = fig.add_subplot(gs_ex[1, 0:2])
+    ax_dec = fig.add_subplot(gs_ex[1, 2])
+    _draw_em_null(ax_dec, ex)
+
+    # ── 1) 镜像谱：query 向上，top-1 候选向下，匹配峰连线（无文字）──
+    qm, qi = ex["q_mz"], ex["q_int"]
+    tm, ti = ex["t_mz"], ex["t_int"]
+    qi_n = qi / np.max(qi)
+    ti_n = ti / np.max(ti)
+    m = ex["matched"]
+    ax_spec.vlines(qm, 0, qi_n, color="#1f77b4", lw=1.2, zorder=2)
+    ax_spec.vlines(tm, 0, -ti_n, color="#d62728", lw=1.2, zorder=2)
+    for row in m:
+        ax_spec.plot([row[0], row[0]],
+                     [row[1] / np.max(qi), -row[2] / np.max(ti)],
+                     color="#555555", lw=0.7, alpha=0.45, zorder=1)
+    ax_spec.axhline(0, color="black", lw=0.9)
+    ax_spec.set_xlim(0, max(qm.max(), tm.max()) + 3)
+    ax_spec.set_ylim(-1.18, 1.18)
+    ax_spec.set_yticks([])
+    ax_spec.set_xlabel("m/z", fontsize=9, fontweight="bold")
+    ax_spec.spines["top"].set_visible(False)
+    ax_spec.spines["right"].set_visible(False)
+
+    # ── 2) 候选分数（top-15）+ EM null 尾部 ──
+    top = ex["top15"]
+    xs = np.arange(1, len(top) + 1)
+    for x, (sc, is_t, is_c) in zip(xs, top):
+        ax_sc.scatter(x, sc, s=100 if is_t else 45,
+                      color="#d62728" if is_t else ("#2ca02c" if is_c else "#9e9e9e"),
+                      marker="*" if is_t else "o", zorder=3)
+    ax_sc.axhline(ex["top1"], color="#d62728", lw=0.8, ls="--", alpha=0.5)
+    ax_sc.set_xlim(0.5, len(xs) + 0.5)
+    ax_sc.set_ylim(0, 1.02)
+    ax_sc.set_xlabel("Candidate rank", fontsize=9, fontweight="bold")
+    ax_sc.set_ylabel("Entropy score", fontsize=9, fontweight="bold")
+    ax_sc.set_xticks(xs[::3])
+    ax_sc.tick_params(labelsize=8)
+    # SNR/margin：置于右上空白区（两示例该区域均无数据点）
+    ax_sc.text(0.98, 0.90, f"SNR = {ex['snr']:.1f}    margin = {ex['margin']:.3f}",
+               transform=ax_sc.transAxes, fontsize=8.5, fontweight="bold",
+               ha="right", va="top")
+    ax_sc.scatter([], [], s=70, color="#d62728", marker="*", label="top-1")
+    ax_sc.scatter([], [], s=45, color="#2ca02c", marker="o",
+                  label="correct structure")
+    ax_sc.scatter([], [], s=45, color="#9e9e9e", marker="o", label="others")
+    ax_sc.legend(loc="lower left", fontsize=7, frameon=False,
+                 borderaxespad=0.1, handletextpad=0.3)
+    ax_sc.spines["top"].set_visible(False)
+    ax_sc.spines["right"].set_visible(False)
+
+    # ── 3) 结构图对比：top-1 / correct / 其他候选（含连续名次区间）──
+    structs = ex.get("structs") or []
+    structs = sorted(structs,
+                     key=lambda s: {"top1": 0, "correct": 1, "other": 2}[s["role"]])
+    for j, m_ in enumerate(structs[:3]):
+        ax_m = fig.add_subplot(gs_ex[2, j])
+        ax_m.axis("off")
+        img = _render_mol(m_["smiles"])
+        if img is not None:
+            ax_m.imshow(img)
+        rng_s = f"rank {m_['rank']}" + \
+            (f"-{m_['rank_end']}" if m_.get("rank_end", m_["rank"]) > m_["rank"] else "")
+        if m_["role"] == "correct":
+            col = "#2ca02c"
+            cap = f"{rng_s} · correct"
+        elif m_["role"] == "top1":
+            col = "#2ca02c"
+            cap = f"{rng_s} · top-1"
+        else:
+            col = "#555555"
+            cap = f"{rng_s}"
+        ax_m.set_title(cap, fontsize=8.5, color=col, fontweight="bold", pad=2)
+        ax_m.text(0.5, -0.10, m_["sik"][:14], transform=ax_m.transAxes,
+                  fontsize=6.5, ha="center", color="#777777")
+        for sp in ax_m.spines.values():
+            sp.set_color(col)
+            sp.set_linewidth(1.2)
+
+    label_panel(ax_spec, letter)
+
+
+def panel_example(ex, letter):
+    """单个示例的独立面板（Panel F / G）。"""
+    fig = plt.figure(figsize=(5.7, 5.8))
+    gs_ex = GridSpec(3, 3, figure=fig, height_ratios=[1.05, 0.95, 0.80],
+                     width_ratios=[1.3, 0.9, 1.0], hspace=0.38, wspace=0.18,
+                     left=0.08, right=0.97, bottom=0.10, top=0.90)
+    _draw_example(fig, gs_ex, ex, letter)
+    return fig
+
+
+# =============================================================================
 # 11. Stitched figure – main output
 # =============================================================================
 
 def render_stitched(long_df, methods):
-    """Render all 5 panels directly onto one figure."""
+    """Render all 5 panels directly onto one figure (v3 布局：
+    Row1 A|C, Row2 B(双版)|D, Row3 E 整行)。"""
     fig = plt.figure(figsize=(FIG_WIDTH, FIG_HEIGHT), facecolor="white")
 
-    gs = GridSpec(2, 3, figure=fig,
-                  left=0.04, right=0.99, bottom=0.06, top=0.91,
-                  hspace=0.32, wspace=0.25)
+    gs = GridSpec(3, 3, figure=fig,
+                  left=0.04, right=0.99, bottom=0.05, top=0.92,
+                  hspace=0.32, wspace=0.22, height_ratios=[1.0, 1.0, 1.3])
 
     # =========================================================================
     # Row 1, Cols 0-1: Panel A – Accuracy vs Quantile + Calibration insets
@@ -1002,136 +1277,8 @@ def render_stitched(long_df, methods):
     label_panel(axA_left, "A", x=-0.15, y=1.12)
 
     # =========================================================================
-    # Row 1, Col 2: Panel B – Accuracy Stratified by SNR + table + residual inset
     # =========================================================================
-    gsB = gs[0, 2].subgridspec(2, 1, height_ratios=[2.7, 1.0], hspace=0.32)
-    axB = fig.add_subplot(gsB[0])
-    axB_tbl = fig.add_subplot(gsB[1])
-    axB_tbl.axis("off")
-
-    sub_b = long_df.dropna(subset=["score_quantile", "correct", "snr_tertile", "rank_plot"])
-    quants_b = sorted(sub_b["score_quantile"].unique())
-    tiers = ["High SNR", "Mid SNR", "Low SNR"]
-
-    if not sub_b.empty:
-        snr_ranges_b = {}
-        for tier in tiers:
-            t_vals = sub_b[sub_b["snr_tertile"] == tier]["snr"]
-            snr_ranges_b[tier] = (t_vals.min(), t_vals.max())
-
-        counts_table_b = {tier: [] for tier in tiers}
-        sig_table_b    = []
-
-        for tier in tiers:
-            accs, cl, ch = [], [], []
-            for q in quants_b:
-                sq = sub_b[(sub_b["score_quantile"] == q) & (sub_b["snr_tertile"] == tier)]
-                counts_table_b[tier].append(len(sq))
-                if len(sq) > 1:
-                    vals = sq["correct"].values
-                    acc = vals.mean()
-                    accs.append(acc * 100)
-                    boot = np.random.choice(vals, size=(500, len(vals)), replace=True)
-                    bm = boot.mean(axis=1)
-                    cl.append(np.percentile(bm, 2.5) * 100)
-                    ch.append(np.percentile(bm, 97.5) * 100)
-                elif len(sq) == 1:
-                    v = sq["correct"].values[0] * 100
-                    accs.append(v); cl.append(v); ch.append(v)
-                else:
-                    accs.append(np.nan); cl.append(np.nan); ch.append(np.nan)
-
-            accs_arr = np.array(accs)
-            mask = ~np.isnan(accs_arr)
-            if mask.sum() >= 2:
-                lo, hi = snr_ranges_b[tier]
-                label = f"{tier} (SNR {lo:.1f}–{hi:.1f})"
-                axB.plot(np.array(quants_b)[mask], accs_arr[mask],
-                         color=SNR_TIER_COLORS[tier], linewidth=2, marker="o", markersize=6,
-                         label=label)
-                axB.fill_between(np.array(quants_b)[mask],
-                                 np.array(cl)[mask], np.array(ch)[mask],
-                                 color=SNR_TIER_COLORS[tier], alpha=0.15)
-                
-                # Dynamic coordinate-aware label offsets
-                for qi, a in zip(np.array(quants_b)[mask], accs_arr[mask]):
-                    if tier == "High SNR":
-                        xytext = (0, 8)
-                        va = "bottom"
-                    elif tier == "Mid SNR":
-                        if qi <= 4:
-                            xytext = (0, 8)
-                            va = "bottom"
-                        else:
-                            xytext = (0, -8)
-                            va = "top"
-                    elif tier == "Low SNR":
-                        if qi <= 8:
-                            xytext = (0, 8)
-                            va = "bottom"
-                        else:
-                            xytext = (0, -14)
-                            va = "top"
-
-                    axB.annotate(f"{a:.1f}", (qi, a), textcoords="offset points",
-                                 xytext=xytext, fontsize=8.5, ha="center", va=va,
-                                 color=SNR_TIER_COLORS[tier], fontweight="bold",
-                                 family="Times New Roman")
-
-        # Significance
-        for q in quants_b:
-            sq_h = sub_b[(sub_b["score_quantile"] == q) & (sub_b["snr_tertile"] == "High SNR")]
-            sq_l = sub_b[(sub_b["score_quantile"] == q) & (sub_b["snr_tertile"] == "Low SNR")]
-            if len(sq_h) > 1 and len(sq_l) > 1:
-                h_vals = sq_h["correct"].values
-                l_vals = sq_l["correct"].values
-                # Welch's t-test for exact continuous p-values
-                _, p_val = stats.ttest_ind(h_vals, l_vals, equal_var=False)
-                sig_table_b.append(_format_p_val(p_val))
-            else:
-                sig_table_b.append("")
-
-        # Table
-        tbl_data = []
-        row_lbls = []
-        for tier in tiers:
-            row_lbls.append(tier.split()[0])
-            tbl_data.append([str(c) for c in counts_table_b[tier]])
-        row_lbls.append("P-val")
-        tbl_data.append(sig_table_b)
-
-        table = axB_tbl.table(cellText=tbl_data, rowLabels=row_lbls,
-                              loc="center", cellLoc="center")
-        style_table(table)
-        n_cols_b = len(tbl_data[0])
-        for i, tier in enumerate(tiers):
-            for j in range(n_cols_b):
-                if (i, j) in table.get_celld():
-                    table[i, j].set_facecolor(SNR_TIER_COLORS[tier])
-                    table[i, j].set_alpha(0.12)
-
-    # Axis labels fontsize: 10 → 12
-    axB.set_xlabel("Score Quantile", fontsize=13, fontweight="bold")
-    axB.set_ylabel("Accuracy (%)", fontsize=13, fontweight="bold")
-    axB.set_xticks(quants_b)
-    axB.set_xticklabels([f"Q{q}" for q in quants_b], fontsize=10, fontweight="bold")
-    axB.spines["top"].set_visible(False)
-    axB.spines["right"].set_visible(False)
-    
-    axB.legend(loc="upper center", bbox_to_anchor=(0.46, -0.13), ncol=3, fontsize=9, frameon=True,
-               facecolor="white", edgecolor="#cccccc", framealpha=0.85)
-    
-    label_panel(axB, "B", x=-0.15, y=1.12)
-
-    # Residual Rank Inset
-    axB_res = inset_axes(axB, width="100%", height="100%",
-                         bbox_to_anchor=(0.60, 0.15, 0.35, 0.24),
-                         bbox_transform=axB.transAxes,
-                         borderpad=0)
-    _draw_residual_rank(axB_res, sub_b)
-
-    # =========================================================================
-    # Row 2, Col 0: Panel C – Heatmap
+    # Row 2, Col 0: Panel C – Heatmap（B/C 互换后至此处）
     # =========================================================================
     gsC = gs[1, 0].subgridspec(1, 2, width_ratios=[18, 1], wspace=0.08)
     axC = fig.add_subplot(gsC[0])
@@ -1196,82 +1343,52 @@ def render_stitched(long_df, methods):
     label_panel(axC, "C")
 
     # =========================================================================
-    # Row 2, Col 1: Panel D – ROC Curve (Legend shifted up slightly to 0.35)
+    # Row 1, Col 2: Panel B – 原版 SNR 分层（B/C 互换后至此处）
+    # =========================================================================
+    gsB = gs[0, 2].subgridspec(2, 1, height_ratios=[2.7, 1.0], hspace=0.32)
+    axB = fig.add_subplot(gsB[0])
+    axB_tbl = fig.add_subplot(gsB[1])
+    axB_tbl.axis("off")
+    _b_side_snr(axB, axB_tbl, long_df)
+    label_panel(axB, "B")
+
+    # =========================================================================
+    # Row 2, Col 1: Panel D – SNR vs Passatutto EM p 累积精度曲线
     # =========================================================================
     axD = fig.add_subplot(gs[1, 1])
-    sub_d = long_df[long_df["method"] == "entropy"].dropna(
-        subset=["match_score", "snr_plot", "correct"]).copy()
-
-    if len(sub_d) >= 100:
-        X_sc = sub_d[["match_score"]].values
-        X_bo = sub_d[["match_score", "snr_plot"]].values
-        y_d  = sub_d["correct"].values
-
-        yt1, yp1 = _run_lr_cv(X_sc, y_d)
-        yt2, yp2 = _run_lr_cv(X_bo, y_d)
-
-        auc1  = roc_auc_score(yt1, yp1);  auc2 = roc_auc_score(yt2, yp2)
-        pr1   = average_precision_score(yt1, yp1); pr2 = average_precision_score(yt2, yp2)
-        brier1 = brier_score_loss(yt1, yp1); brier2 = brier_score_loss(yt2, yp2)
-        ll1  = log_loss(yt1, yp1); ll2 = log_loss(yt2, yp2)
-
-        fpr1, _, tm1, tl1, th1 = _bootstrap_roc(yt1, yp1)
-        fpr2, _, tm2, tl2, th2 = _bootstrap_roc(yt2, yp2)
-
-        axD.plot([0, 1], [0, 1], "--", color="grey", linewidth=0.8, label="Chance")
-        axD.fill_between(fpr1, tl1, th1, color="#1f77b4", alpha=0.15)
-        axD.plot(fpr1, tm1, color="#1f77b4", linewidth=2, label=f"Score Only (AUC={auc1:.3f})")
-        axD.fill_between(fpr2, tl2, th2, color="#d62728", alpha=0.15)
-        axD.plot(fpr2, tm2, color="#d62728", linewidth=2, label=f"Score + SNR (AUC={auc2:.3f})")
-
-        # Axis labels fontsize: 10 → 12
-        axD.set_xlabel("False Positive Rate", fontsize=13, fontweight="bold")
-        axD.set_ylabel("True Positive Rate", fontsize=13, fontweight="bold")
-        
-        axD.legend(loc="lower right", bbox_to_anchor=(0.98, 0.35), ncol=1, fontsize=9, frameon=True,
-                   facecolor="white", edgecolor="#cccccc", framealpha=0.85)
-        axD.spines["top"].set_visible(False)
-        axD.spines["right"].set_visible(False)
-
-        # Inset table
-        axD_ins = inset_axes(axD, width="100%", height="100%",
-                             bbox_to_anchor=(0.48, 0.01, 0.50, 0.40),
-                             bbox_transform=axD.transAxes,
-                             borderpad=0)
-        axD_ins.axis("off")
-
-        def _fmt(v1, v2, lb):
-            if lb:
-                pct = (v2 - v1) / abs(v1) * 100 if abs(v1) > 1e-10 else 0
-                return f"{'+' if pct > 0 else ''}{pct:.1f}%", "green" if pct < 0 else "red"
-            else:
-                diff = v2 - v1
-                return f"{'+' if diff > 0 else ''}{diff:.3f}", "green" if diff > 0 else "red"
-
-        metrics_d = [
-            ("ROC AUC", auc1, auc2, False), ("PR AUC", pr1, pr2, False),
-            ("Brier", brier1, brier2, True), ("LogLoss", ll1, ll2, True),
-        ]
-        tbl_data = []
-        for name, v1, v2, lb in metrics_d:
-            imp, col = _fmt(v1, v2, lb)
-            tbl_data.append([name, f"{v1:.4f}", f"{v2:.4f}", imp])
-
-        col_labels_d = ["Metric", "Score", "Score+SNR", "Δ"]
-        table = axD_ins.table(cellText=tbl_data, colLabels=col_labels_d, loc="center", cellLoc="center")
-        style_table(table, row_height=0.13)
-        for j in range(len(col_labels_d)):
-            table[0, j].set_facecolor("#e0e0e0")
-        for i, (name, v1, v2, lb) in enumerate(metrics_d):
-            imp, col = _fmt(v1, v2, lb)
-            cell = table[i+1, 3]; cell.get_text().set_color(col)
-
+    _draw_panel_f(axD, long_df)
     label_panel(axD, "D")
 
     # =========================================================================
-    # Row 2, Col 2: Panel E – Similarity vs SNR (Legend moved up, font larger)
+    # Row 2, Col 2: Panel E – ROC Curve（Score / SNR / Score+SNR）
     # =========================================================================
     axE = fig.add_subplot(gs[1, 2])
+    sub_d = long_df[long_df["method"] == "entropy"].dropna(
+        subset=["match_score", "snr_plot", "correct"]).copy()
+
+    _draw_panel_d(axE, sub_d, draw_table=True)
+    label_panel(axE, "E")
+
+    # =========================================================================
+    # Row 3, Cols 0-1: Panel F / G – 两个示例（EM 高置信但错 | EM 低置信但 SNR 高且对）
+    # =========================================================================
+    ex1, ex2 = _load_examples()
+    if ex1 is not None:
+        gsF = gs[2, 0].subgridspec(3, 3, height_ratios=[1.05, 0.95, 0.80],
+                                   width_ratios=[1.3, 0.9, 1.0], hspace=0.38,
+                                   wspace=0.18)
+        _draw_example(fig, gsF, ex1, "F")
+        gsG = gs[2, 1].subgridspec(3, 3, height_ratios=[1.05, 0.95, 0.80],
+                                   width_ratios=[1.3, 0.9, 1.0], hspace=0.38,
+                                   wspace=0.18)
+        _draw_example(fig, gsG, ex2, "G")
+    else:
+        print("  WARNING: examples_5Da.npz missing — Panel F/G skipped.")
+
+    # =========================================================================
+    # Row 3, Col 2: Panel H – Similarity vs SNR
+    # =========================================================================
+    axH = fig.add_subplot(gs[2, 2])
     sub_e = long_df[long_df["rank"] > 1].dropna(subset=["snr_plot", "similarity"]).copy()
 
     if not sub_e.empty:
@@ -1294,7 +1411,7 @@ def render_stitched(long_df, methods):
                 x_fit, y_fit = x_raw, y_raw
 
             lw = lowess(y_fit, x_fit, frac=0.3, return_sorted=True)
-            axE.plot(lw[:, 0], lw[:, 1], color=c, linewidth=2,
+            axH.plot(lw[:, 0], lw[:, 1], color=c, linewidth=2,
                      label=f"{m.capitalize()} (ρ={rho_m:+.3f})")
 
             n_grid = 100
@@ -1309,17 +1426,17 @@ def render_stitched(long_df, methods):
             boot_curves = np.array(boot_curves)
             ci_lo = np.percentile(boot_curves, 2.5, axis=0)
             ci_hi = np.percentile(boot_curves, 97.5, axis=0)
-            axE.fill_between(x_grid, ci_lo, ci_hi, color=c, alpha=0.10)
+            axH.fill_between(x_grid, ci_lo, ci_hi, color=c, alpha=0.10)
 
     # Axis labels fontsize: 10 → 12
-    axE.set_xlabel("log10(1 + SNR)", fontsize=13, fontweight="bold")
-    axE.set_ylabel("Top-1 Similarity", fontsize=13, fontweight="bold")
-    axE.spines["top"].set_visible(False)
-    axE.spines["right"].set_visible(False)
+    axH.set_xlabel("log10(1 + SNR)", fontsize=13, fontweight="bold")
+    axH.set_ylabel("Top-1 Similarity", fontsize=13, fontweight="bold")
+    axH.spines["top"].set_visible(False)
+    axH.spines["right"].set_visible(False)
     
-    axE.legend(loc="upper left", bbox_to_anchor=(0.02, 1.04), ncol=1, fontsize=10.0, frameon=True,
+    axH.legend(loc="upper left", bbox_to_anchor=(0.02, 1.04), ncol=1, fontsize=10.0, frameon=True,
                facecolor="white", edgecolor="#cccccc", framealpha=0.85)
-    label_panel(axE, "E")
+    label_panel(axH, "H")
 
     return fig
 

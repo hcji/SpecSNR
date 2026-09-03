@@ -87,7 +87,7 @@ Explorer, 7-Zip, macOS Archive Utility and Python ≥ 3.3 can all extract them.
 
 | Output | Script | Required data (included in this repository) |
 |---|---|---|
-| **Fig. 2** | `scripts/plot_massspecgym_figure_5Da.py` | `analysis/MassSpecGym_Matching/benchmark_5Da.csv` |
+| **Fig. 2** | `scripts/plot_massspecgym_figure_5Da.py` | `analysis/MassSpecGym_Matching/benchmark_5Da.csv`, `analysis/MassSpecGym_Matching/benchmark_5Da_em.csv`, `analysis/MassSpecGym_Matching/examples_5Da.npz` |
 | **Fig. 3** | `scripts/plot_casmi_insilicon_tools_figure.py` | `analysis/CASMI_InSilicon/casmi_tool_benchmark.csv`, `data/CASMI/all_casmi.mgf`, `data/CASMI/converted/` |
 | **Fig. 4** | `scripts/plot_gnps_deepmass_figure.py` | `analysis/GNPS_deepmass/`, `analysis/GNPS_vs_NIST23/gnps_nist_overlap.{csv,json}` |
 | **Supp Fig. 1** | `supplementary/plot_supp_fig_1.py` | `data/MassSpecGym/MassSpecGym1.5_query.tsv`, `analysis/MassSpecGym_Matching/_cache/library_metadata.pkl` |

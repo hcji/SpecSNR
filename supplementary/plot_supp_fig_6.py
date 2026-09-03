@@ -45,10 +45,10 @@ CONVERTED_DIR = os.path.join(CASMI_DIR, "converted")
 OUTPUT_PDF = os.path.join(SCRIPT_DIR, "plot_supp_fig_6.pdf")
 OUTPUT_PNG = os.path.join(SCRIPT_DIR, "plot_supp_fig_6.png")
 
-METHODS = ["deepmass_1", "metfrag_1", "sirius_1"]
+METHODS = ["deepmass_1", "metfrag_r", "sirius_1"]
 METHOD_LABELS = {
     "deepmass_1": "DeepMass 2.0",
-    "metfrag_1":  "MetFrag 2.5",
+    "metfrag_r":  "MetFrag 2.5",
     "sirius_1":   "SIRIUS 5.8",
 }
 METRIC_COLORS = {
@@ -479,7 +479,7 @@ def main():
                   hspace=0.42, wspace=0.30)
 
     panel_letters = ["a", "b", "c", "d"]
-    panel_methods = ["deepmass_1", "metfrag_1", "sirius_1"]
+    panel_methods = ["deepmass_1", "metfrag_r", "sirius_1"]
 
     for idx, method in enumerate(panel_methods):
         row, col = divmod(idx, 2)

@@ -10,7 +10,10 @@ Panels:
       Correct 蓝 / Incorrect 红 散点, 灰色十分位网格
       Logistic 回归 decision boundary（黑色虚线）+ 文本框 y=mx+c / ACC / n
       底部/右侧 KDE 边缘分布（保留 v1 设定）
-  B – 案例研究: Ambiguous vs Confident (DeepMass, 谱图 + 候选表)
+  B – 案例研究: Ambiguous vs Confident (DeepMass, 谱图 + 候选得分阶梯图, 条形右侧
+      标注 2D 化合物结构) Score 与 SNR 的差异/优势: Score 只给出候选排名,
+      近平局时无法分辨; SNR 独立度量谱图质量, 低 SNR 警示注解不可信
+      (案例 1 为非脂类近平局对: 分数并列但结构差异大)
   C – ROC 对比: Score Only (虚线) vs Score + SNR (实线) + ΔAUC 柱状图
   D – 小提琴图: x = True Annotation (Correct/Incorrect), y = SpecSNR 分布, 按方法分组
 
@@ -27,6 +30,8 @@ Panels:
 from __future__ import annotations
 
 import os
+import io
+import re
 import warnings
 from typing import Dict, List, Optional, Tuple
 
@@ -38,6 +43,7 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib.gridspec import GridSpec
+from matplotlib.offsetbox import OffsetImage, AnnotationBbox
 
 from sklearn.linear_model import LogisticRegression
 from sklearn.preprocessing import StandardScaler
@@ -395,7 +401,7 @@ def draw_panel_a(fig, gs, long_df, compact=False):
 
 
 def panel_a_figure(long_df):
-    fig = plt.figure(figsize=(13.8, 5.6))
+    fig = plt.figure(figsize=(13.8, 4.48))  # 高度较原 5.6 压缩 20%
     gs = fig.add_gridspec(1, 3, left=0.07, right=0.985, bottom=0.16, top=0.86,
                           wspace=0.22)
     axes = draw_panel_a(fig, gs, long_df, compact=False)
@@ -416,8 +422,70 @@ def panel_a_figure(long_df):
 # 5. Panel B – 案例研究（DeepMass）
 # =============================================================================
 
-def _plot_spectrum(ax, peaks: List[Tuple[float, float]], color: str = "#333333",
-                   linewidth: float = 0.6, alpha: float = 0.85):
+def _parse_formula(formula: str) -> Dict[str, int]:
+    """分子式 → 元素计数, 如 'C34H58O4' → {'C':34, 'H':58, 'O':4}"""
+    out: Dict[str, int] = {}
+    for el, num in re.findall(r"([A-Z][a-z]?)(\d*)", formula or ""):
+        out[el] = int(num) if num else 1
+    return out
+
+
+def _is_lipid_like(formula: str) -> bool:
+    """按分子式启发式判断是否脂类（长链脂肪酸/酯、磷脂等）。
+    Panel B 的歧义案例不使用脂类，避免「长链同系物靠分子式即判对」的琐碎示例。"""
+    d = _parse_formula(formula)
+    c_atoms = d.get("C", 0)
+    n_atoms = d.get("N", 0)
+    o_atoms = d.get("O", 0)
+    p_atoms = d.get("P", 0)
+    if p_atoms > 0 and c_atoms >= 12:          # 磷脂
+        return True
+    if n_atoms == 0 and c_atoms >= 18 and o_atoms <= 5:   # 长链脂肪酸/酯
+        return True
+    if c_atoms >= 30 and o_atoms <= 8 and n_atoms <= 1:
+        return True
+    return False
+
+
+# ---- 2D 结构渲染（RDKit + PIL, 可选依赖） ----
+try:
+    from rdkit import Chem
+    from rdkit.Chem.Draw import rdMolDraw2D
+    from PIL import Image
+    RDKIT_OK = True
+except Exception:
+    RDKIT_OK = False
+
+_MOL_IMG_CACHE: Dict[str, object] = {}
+
+
+def _mol_image(smiles: str):
+    """SMILES → 透明背景 RGBA PIL 图像（2D 结构）; 解析失败返回 None。
+    结果按 SMILES 缓存, 高分辨率渲染保证 600 dpi 输出清晰。"""
+    if not RDKIT_OK or not smiles:
+        return None
+    if smiles not in _MOL_IMG_CACHE:
+        img = None
+        try:
+            mol = Chem.MolFromSmiles(smiles)
+            if mol is not None:
+                d = rdMolDraw2D.MolDraw2DCairo(800, 400)
+                opts = d.drawOptions()
+                opts.clearBackground = False
+                opts.backgroundColour = (0, 0, 0, 0)
+                opts.bondLineWidth = 3
+                opts.padding = 0.06
+                rdMolDraw2D.PrepareAndDrawMolecule(d, mol)
+                d.FinishDrawing()
+                img = Image.open(io.BytesIO(d.GetDrawingText())).convert("RGBA")
+        except Exception:
+            img = None
+        _MOL_IMG_CACHE[smiles] = img
+    return _MOL_IMG_CACHE[smiles]
+
+
+def _plot_spectrum(ax, peaks: List[Tuple[float, float]], color: str = "#1a1a1a",
+                   linewidth: float = 1.0, alpha: float = 1.0):
     if not peaks:
         ax.text(0.5, 0.5, "No peaks", ha="center", va="center",
                 transform=ax.transAxes)
@@ -427,11 +495,13 @@ def _plot_spectrum(ax, peaks: List[Tuple[float, float]], color: str = "#333333",
     max_int = int_array.max()
     if max_int > 0:
         int_array = int_array / max_int
-    for mz, inten in zip(mz_array, int_array):
-        if inten > 0.001:
-            ax.plot([mz, mz], [0, inten], color=color, linewidth=linewidth,
-                    alpha=alpha)
-    ax.axhline(y=0, color="black", linewidth=0.4)
+    keep = int_array > 0.001
+    mz_array, int_array = mz_array[keep], int_array[keep]
+    # 竖线谱: 加粗、不透明、深色, 顶部留白让峰形更清晰
+    ax.vlines(mz_array, 0, int_array, color=color, linewidth=linewidth,
+              alpha=alpha)
+    ax.axhline(y=0, color="black", linewidth=0.6)
+    ax.set_ylim(-0.02, 1.08)
     ax.set_xlabel("m/z", fontsize=13)
     ax.set_ylabel("Rel. Intensity", fontsize=13)
     ax.spines["top"].set_visible(False)
@@ -457,90 +527,126 @@ def load_candidates(identifier: str, method_dir: str) -> List[dict]:
                 continue
             smiles = row[3].strip() if len(row) > 3 else ""
             inchikey = row[4].strip() if len(row) > 4 else ""
+            formula = row[2].strip() if len(row) > 2 else ""
             ss_str = row[7].strip() if len(row) > 7 else ""
             try:
                 ss = float(ss_str) if ss_str else 0.0
             except ValueError:
                 ss = 0.0
-            candidates.append({"smiles": smiles, "inchikey": inchikey,
+            candidates.append({"title": row[1].strip(), "smiles": smiles,
+                               "inchikey": inchikey, "formula": formula,
                                "structure_score": ss})
     return candidates
 
 
-def _draw_candidate_table(ax, candidates: List[dict], correct_inchikey: str,
-                          title: str, top_score_title: str, snr_value: float,
-                          compact: bool = False):
+def _draw_score_ladder(ax, candidates: List[dict], correct_inchikey: str,
+                       title: str, n_show: int = 5, compact: bool = False):
+    """候选得分阶梯图: 横条 = top-n 候选的 Structure Score（rank 1 在最上）,
+    正确候选红色高亮, 每个条形右侧标注 2D 化合物结构 (RDKit),
+    top-1/top-2 条形末端之间标注 ΔScore 水平括号。
+    与纯文本候选表相比, 阶梯图能直观呈现 Score 排名的「近平局 vs 明显领先」,
+    从而对照 SNR 高/低说明两者差异。"""
     fs = COMPACT_FS if compact else 1.0
-    ax.axis("off")
-    ax.text(0.0, 1.02, title, transform=ax.transAxes, fontsize=12 * fs,
-            fontweight="bold", va="bottom", ha="left")
-    ax.text(0.0, 0.93, f"Top Structure Score = {top_score_title}",
-            transform=ax.transAxes, fontsize=10 * fs, va="top", ha="left")
-    ax.text(0.0, 0.87, f"SNR = {snr_value:.2f}", transform=ax.transAxes,
-            fontsize=10 * fs, va="top", ha="left", fontweight="bold",
-            color="#d62728" if snr_value < 2 else "#2ca02c")
-
-    col_labels = ["Rank", "Structure Score", "SMILES"]
-    n_rows = min(len(candidates), 8)
-    table_bottom = 0.02
-    table_top = 0.78
-    row_height = (table_top - table_bottom) / (n_rows + 1)
-    col_widths = [0.08, 0.20, 0.72]
-    col_starts = [0.0]
-    for w in col_widths[:-1]:
-        col_starts.append(col_starts[-1] + w)
-
-    for j, (label, cs) in enumerate(zip(col_labels, col_starts)):
-        ax.text(cs + col_widths[j] / 2, table_top + row_height * 0.2,
-                label, fontsize=8 * fs, fontweight="bold", ha="center",
-                va="center", transform=ax.transAxes)
-    ax.plot([0.0, 1.0], [table_top, table_top], color="black", linewidth=0.6,
-            transform=ax.transAxes, clip_on=False)
+    top = candidates[:n_show]
+    if not top:
+        ax.axis("off")
+        return
 
     correct_prefix = correct_inchikey[:14].upper()
-    for i in range(n_rows):
-        cand = candidates[i]
-        row_y = table_top - (i + 1) * row_height
-        is_correct = cand["inchikey"][:14].upper() == correct_prefix
-        row_color = "#d62728" if is_correct else "#555555"
-        if is_correct:
-            rect = plt.Rectangle((0.0, row_y), 1.0, row_height,
-                                 transform=ax.transAxes, facecolor="#ffebee",
-                                 edgecolor="none", alpha=0.5, zorder=-1)
-            ax.add_patch(rect)
-        ax.text(col_starts[0] + col_widths[0] / 2, row_y + row_height / 2,
-                str(i + 1), fontsize=8 * fs, ha="center", va="center",
-                transform=ax.transAxes, color=row_color,
-                fontweight="bold" if is_correct else "normal")
-        ax.text(col_starts[1] + col_widths[1] / 2, row_y + row_height / 2,
-                f"{cand['structure_score']:.4f}", fontsize=8 * fs, ha="center",
-                va="center", transform=ax.transAxes, color=row_color)
-        smi = cand["smiles"]
-        if len(smi) > 50:
-            smi = smi[:47] + "..."
-        ax.text(col_starts[2] + 0.01, row_y + row_height / 2,
-                smi, fontsize=8 * fs, ha="left", va="center",
-                transform=ax.transAxes, color=row_color, fontfamily="monospace")
+    scores = np.array([c["structure_score"] for c in top], dtype=float)
+    y_pos = np.arange(len(top))[::-1]  # rank 1 在最上方
+    is_correct = [c["inchikey"][:14].upper() == correct_prefix for c in top]
+    bar_colors = ["#d62728" if ic else "#9e9e9e" for ic in is_correct]
 
-    ax.plot([0.0, 1.0], [table_bottom - row_height, table_bottom - row_height],
-            color="black", linewidth=0.4, transform=ax.transAxes, clip_on=False)
+    ax.barh(y_pos, scores, height=0.55, color=bar_colors,
+            edgecolor="none", zorder=3)
+
+    # y 轴标签: "rank. 候选名", 正确候选红色加粗 + ✓
+    # 多库合并标题取首个名称; 空标题回退为分子式
+    labels = []
+    for i, c in enumerate(top):
+        t = (c["title"] or "").split("|")[0].strip() or c.get("formula", "")
+        if len(t) > 26:
+            t = t[:24] + "…"
+        labels.append(f"{i + 1}. {t}" + ("  ✓" if is_correct[i] else ""))
+    ax.set_yticks(y_pos)
+    ax.set_yticklabels(labels, fontsize=7.5 * fs)
+    for lab, ic in zip(ax.get_yticklabels(), is_correct):
+        if ic:
+            lab.set_color("#d62728")
+            lab.set_fontweight("bold")
+
+    # 先定坐标范围, 再按行距计算结构图尺寸
+    ax.set_xlim(0, max(scores) + 0.11)
+    ax.set_ylim(-0.60, y_pos[0] + 1.35)
+
+    # top-1 与 top-2 条形末端之间的 ΔScore 水平双箭头（上方, 不遮挡结构图）;
+    # 近平局时括号强制最小宽度, 保证可读
+    if len(top) >= 2:
+        x1, x2 = float(scores[0]), float(scores[1])
+        x_lo, x_hi = sorted((x1, x2))
+        x_mid = (x_lo + x_hi) / 2
+        half_w = max((x_hi - x_lo) / 2, 0.015)
+        x_lo, x_hi = x_mid - half_w, x_mid + half_w
+        y_bra = y_pos[0] + 0.70
+        ax.annotate("", xy=(x_lo, y_bra), xytext=(x_hi, y_bra),
+                    arrowprops=dict(arrowstyle="<->", lw=1.0, color="black",
+                                    shrinkA=0, shrinkB=0))
+        ax.text(x_mid, y_bra + 0.12,
+                f"ΔScore = {x1 - x2:.3f}", ha="center", va="bottom",
+                fontsize=8.5 * fs, fontweight="bold")
+
+    # 每个条形右侧标注 2D 结构（高度 ≈ 85% 行距, 避免行间重叠）
+    y_tr = ax.transData.transform
+    pitch_px = abs(y_tr((0.0, 1.0))[1] - y_tr((0.0, 0.0))[1])
+    img_h_px = 0.85 * pitch_px
+    for y, c in zip(y_pos, top):
+        img = _mol_image(c["smiles"])
+        if img is None:
+            continue
+        zoom = img_h_px * 72.0 / (ax.figure.dpi * img.size[1])  # zoom 以磅为单位
+        ab = AnnotationBbox(OffsetImage(img, zoom=zoom),
+                            (c["structure_score"] + 0.012, y),
+                            xycoords="data", frameon=False,
+                            box_alignment=(0, 0.5), pad=0, zorder=5)
+        ax.add_artist(ab)
+
+    ax.set_xlabel("Structure Score", fontsize=9 * fs)
+    ax.tick_params(labelsize=7.5 * fs)
+    ax.spines["top"].set_visible(False)
+    ax.spines["right"].set_visible(False)
+    ax.set_title(title, fontsize=10 * fs, fontweight="bold")
 
 
 def find_case_study_pair(long_df: pd.DataFrame, spectra: Dict[str, dict],
                          method: str = "DeepMass") -> Tuple[dict, dict]:
     """搜索 Ambiguous(rank>1, 低SNR) vs Confident(rank==1, 高SNR) 案例对。
-    条件（同 CASMI）: 候选 ≥6、InChIKey-14 唯一、ambiguous 的 top-3 恰好 1 个正确、
-    score 百分位接近（±5pp 优先，±10pp 兜底）。confident 按 score_pct 分桶加速。"""
+    优先使用人工精选案例对（通过质量筛选后直接返回）; 否则自动搜索。
+    自动搜索条件: 候选 ≥6、InChIKey-14 唯一、正确答案在 top-3、
+    top-1/top-2 接近平局（ΔScore 小）、score 百分位接近（±5pp 优先，±10pp 兜底）。
+    歧义案例排除脂类（避免长链同系物等琐碎示例）。"""
+    # 精选案例对（案例 1 为非脂类: top-1 与正确答案分数近平局但结构差异大,
+    #   Tanimoto≈0.23 骨架不同, 比同系物近平局更有说服力）:
+    #   challenge_102: top-1 = 3',4'-demethylenepodophyllotoxin（错, SS 0.0873）,
+    #                  正确答案 (rank 2, SS 0.0863) 与 top-1 ΔScore≈0.001,
+    #                  SNR=0.69
+    #   challenge_358: top-1 = pentoxifylline（对, SS 0.175）, SNR=2.30
+    PREFERRED_PAIR = ("challenge_102", "challenge_358")
+
     sub = long_df[(long_df["method"] == method) & (long_df["snr"].notna())].copy()
     ambiguous = sub[(sub["rank"] > 1) & (sub["snr"] < 2) & (sub["snr"] > 0.01)]
     confident = sub[(sub["rank"] == 1) & (sub["snr"] > 2)]
-    print(f"  Case-search candidates: ambiguous={len(ambiguous)}, "
-          f"confident={len(confident)}")
+    # 歧义案例排除脂类
+    ambiguous = ambiguous[~ambiguous["identifier"].map(
+        lambda qid: _is_lipid_like(spectra.get(qid, {}).get("formula", "")))]
+    print(f"  Case-search candidates: ambiguous={len(ambiguous)} "
+          f"(non-lipid), confident={len(confident)}")
 
-    # 缓存: 候选数 / InChIKey 唯一性 / top-3 正确数
+    # 缓存: 候选数 / InChIKey 唯一性 / 正确答案排名 / top1-top2 ΔScore
     cc_cache: Dict[str, int] = {}
     uniq_cache: Dict[str, bool] = {}
-    top3_cache: Dict[str, int] = {}
+    cr_cache: Dict[str, Optional[int]] = {}
+    dss_cache: Dict[str, float] = {}
 
     def _n_candidates(qid: str) -> int:
         if qid not in cc_cache:
@@ -560,19 +666,50 @@ def find_case_study_pair(long_df: pd.DataFrame, spectra: Dict[str, dict],
             uniq_cache[qid] = len(prefixes) == len(set(prefixes)) and len(prefixes) > 0
         return uniq_cache[qid]
 
-    def _top3_correct_count(qid: str) -> int:
-        if qid not in top3_cache:
-            spectrum = spectra.get(qid, {})
-            correct_ik = spectrum.get("inchikey", "")
+    def _correct_rank(qid: str) -> Optional[int]:
+        """正确答案在候选列表中的排名（1 起）, 未找到返回 None。"""
+        if qid not in cr_cache:
+            correct_ik = spectra.get(qid, {}).get("inchikey", "")
             cands = load_candidates(qid, DEEPMASS_DIR)
-            if not correct_ik:
-                top3_cache[qid] = 0
-            else:
-                prefix = correct_ik[:14].upper()
-                top3_cache[qid] = sum(
-                    1 for c in cands[:3]
-                    if c["inchikey"][:14].upper() == prefix)
-        return top3_cache[qid]
+            prefix = correct_ik[:14].upper()
+            ranks = [i + 1 for i, c in enumerate(cands)
+                     if c["inchikey"][:14].upper() == prefix]
+            cr_cache[qid] = ranks[0] if ranks else None
+        return cr_cache[qid]
+
+    def _delta_ss(qid: str) -> float:
+        """top-1 与 top-2 的 Structure Score 差（越小越接近平局）。"""
+        if qid not in dss_cache:
+            cands = load_candidates(qid, DEEPMASS_DIR)
+            dss_cache[qid] = (cands[0]["structure_score"]
+                              - cands[1]["structure_score"]
+                              if len(cands) >= 2 else 99.0)
+        return dss_cache[qid]
+
+    def _ambiguous_bonus(ra: pd.Series) -> float:
+        """歧义案例质量分: 近平局 + 正确答案紧邻 top-1 + 低 SNR 对比 + 高分仍错。"""
+        dss = _delta_ss(ra["identifier"])
+        cr = _correct_rank(ra["identifier"])
+        tie = max(0.0, 1.0 - dss / 0.04)            # top-1/top-2 越平局越有说服力
+        near = 1.0 if cr == 2 else (0.5 if cr == 3 else 0.0)
+        contrast = (2.0 - ra["snr"]) / 2.0          # SNR 越低, 与高 SNR 案例对比越强
+        top = min(ra["match_score"] / 0.20, 1.0)    # 「高分仍错」比低分错更有说服力
+        return 1.0 * tie + 0.8 * near + 0.5 * contrast + 0.4 * top
+
+    # ---- 1) 精选案例对优先 ----
+    qa, qc = PREFERRED_PAIR
+    pref_pair = None
+    row_a = sub[sub["identifier"] == qa]
+    row_c = sub[sub["identifier"] == qc]
+    if (len(row_a) == 1 and len(row_c) == 1
+            and 0.01 < row_a.iloc[0]["snr"] < 2 and row_a.iloc[0]["rank"] > 1
+            and row_c.iloc[0]["snr"] > 2 and row_c.iloc[0]["rank"] == 1
+            and not _is_lipid_like(spectra.get(qa, {}).get("formula", ""))
+            and _n_candidates(qa) >= 6 and _has_unique_inchikeys(qa)
+            and _correct_rank(qa) in (2, 3)
+            and _n_candidates(qc) >= 6 and _has_unique_inchikeys(qc)):
+        pref_pair = (row_a.iloc[0], row_c.iloc[0])
+        print(f"  Using curated case pair: {qa} vs {qc}")
 
     # confident 按 score_pct 分桶（0..100）
     conf_buckets: Dict[int, List] = {}
@@ -587,7 +724,7 @@ def find_case_study_pair(long_df: pd.DataFrame, spectra: Dict[str, dict],
                 continue
             if _n_candidates(ra["identifier"]) < 6 or \
                     not _has_unique_inchikeys(ra["identifier"]) or \
-                    _top3_correct_count(ra["identifier"]) != 1:
+                    _correct_rank(ra["identifier"]) not in (2, 3):
                 continue
             lo_b = max(0, int(da) - band)
             hi_b = min(100, int(da) + band)
@@ -601,29 +738,26 @@ def find_case_study_pair(long_df: pd.DataFrame, spectra: Dict[str, dict],
                     if _n_candidates(rc["identifier"]) < 6 or \
                             not _has_unique_inchikeys(rc["identifier"]):
                         continue
-                    ratio = sc / max(sa, 0.001)
-                    if band == 5:
-                        bonus = 0.3 if da >= dc else 0.0
-                        pair_score = (1.0 - abs(da - dc) / 50) + \
-                            min(ratio / 50, 1.0) + bonus
-                    else:
-                        bonus = 0.2 if da >= dc else 0.0
-                        pair_score = (1.0 - abs(da - dc) / 60) + \
-                            min(ratio / 100, 0.5) + bonus
+                    bonus = 0.2 if da >= dc else 0.0
+                    pair_score = (1.0 - abs(da - dc) / 50) + \
+                        0.6 * _ambiguous_bonus(ra) + bonus
                     if pair_score > best_score:
                         best_score = pair_score
                         best_pair = (ra, rc)
         return best_pair
 
-    best_pair = _search(5, True) or _search(10, False)
+    best_pair = pref_pair or _search(5, True) or _search(10, False)
     if best_pair is None:
         raise RuntimeError("Could not find suitable case study pair")
 
     row_a, row_c = best_pair
     print(f"  Case 1 (Ambiguous): {row_a['identifier']}, score={row_a['match_score']:.4f}, "
-          f"rank={int(row_a['rank'])}, SNR={row_a['snr']:.2f}")
+          f"rank={int(row_a['rank'])}, SNR={row_a['snr']:.2f}, "
+          f"correct_rank={_correct_rank(row_a['identifier'])}, "
+          f"ΔScore={_delta_ss(row_a['identifier']):.4f}")
     print(f"  Case 2 (Confident): {row_c['identifier']}, score={row_c['match_score']:.4f}, "
-          f"rank={int(row_c['rank'])}, SNR={row_c['snr']:.2f}")
+          f"rank={int(row_c['rank'])}, SNR={row_c['snr']:.2f}, "
+          f"ΔScore={_delta_ss(row_c['identifier']):.4f}")
     print(f"  Score diff: {abs(row_a['match_score'] - row_c['match_score']):.4f}")
 
     def _info(row):
@@ -635,21 +769,30 @@ def find_case_study_pair(long_df: pd.DataFrame, spectra: Dict[str, dict],
 
 
 def draw_panel_b(fig, gs, long_df, spectra, compact=False):
-    """Panel B: 案例研究（谱图在上、候选表在下，两例并排）。gs: 2×2 GridSpec。"""
+    """Panel B: SNR 与 Score 差异/优势案例研究（谱图在上、得分阶梯图在下, 两例并排）。
+    gs: 2×2 GridSpec。案例 1 = 低 SNR 歧义案例（非脂类）, 案例 2 = 高 SNR 自信案例。"""
     fs = COMPACT_FS if compact else 1.0
     case1, case2 = find_case_study_pair(long_df, spectra, method="DeepMass")
 
     first_ax = None
     for col_idx, (case_info, subtitle) in enumerate([
-        (case1, "Ambiguous — High Score, Low Confidence"),
-        (case2, "Confident — High Score, High Confidence"),
+        (case1, "Ambiguous — near-tie Score, low SNR"),
+        (case2, "Confident — high Score, high SNR"),
     ]):
         ax_spec = fig.add_subplot(gs[0, col_idx])
-        ax_tbl = fig.add_subplot(gs[1, col_idx])
+        ax_lad = fig.add_subplot(gs[1, col_idx])
         if col_idx == 0:
             first_ax = ax_spec
 
         _plot_spectrum(ax_spec, case_info["spectrum"].get("peaks", []))
+
+        # SNR 徽标（谱图内左上角）: 低=红 / 高=绿
+        snr = case_info["snr"]
+        snr_low = snr < 2
+        snr_color = "#d62728" if snr_low else "#2ca02c"
+        ax_spec.text(0.02, 0.96, f"SNR = {snr:.2f}  ({'LOW' if snr_low else 'HIGH'})",
+                     transform=ax_spec.transAxes, ha="left", va="top",
+                     fontsize=10 * fs, fontweight="bold", color=snr_color)
 
         formula = case_info["spectrum"].get("formula", "")
         adduct = case_info["spectrum"].get("adduct", "")
@@ -659,31 +802,15 @@ def draw_panel_b(fig, gs, long_df, spectra, compact=False):
 
         candidates = load_candidates(case_info["challenge"], DEEPMASS_DIR)
         correct_inchikey = case_info["spectrum"].get("inchikey", "")
-        top_score = candidates[0]["structure_score"] if candidates else 0.0
-        _draw_candidate_table(
-            ax_tbl, candidates, correct_inchikey,
-            title=f"Spectrum {col_idx + 1}: {subtitle}",
-            top_score_title=f"{top_score:.4f}",
-            snr_value=case_info["snr"], compact=compact)
-
-        if col_idx == 0:
-            explanation = ("Even with a moderately high Structure Score, the top candidates "
-                           "are nearly indistinguishable.\nLow SNR → the annotation cannot be trusted.")
-        else:
-            explanation = ("The correct hit clearly dominates the candidate list with high "
-                           "Structure Score.\nHigh SNR → the annotation is reliable and can be trusted.")
-        ax_tbl.text(0.5, -0.10, explanation, transform=ax_tbl.transAxes,
-                    fontsize=8.5 * fs, ha="center", va="top", style="italic",
-                    color="#444444",
-                    bbox=dict(boxstyle="round,pad=0.3", facecolor="#f8f8f8",
-                              edgecolor="#dddddd", alpha=0.85))
+        _draw_score_ladder(ax_lad, candidates, correct_inchikey, subtitle,
+                           compact=compact)
     return first_ax
 
 
 def panel_b_figure(long_df, spectra):
     fig = plt.figure(figsize=(16, 9))
     gs = fig.add_gridspec(2, 2, left=0.04, right=0.97, bottom=0.06, top=0.95,
-                          hspace=0.30, wspace=0.22, height_ratios=[1.0, 1.15])
+                          hspace=0.30, wspace=0.22, height_ratios=[0.8, 1.35])
     draw_panel_b(fig, gs, long_df, spectra, compact=False)
     return fig
 
@@ -894,8 +1021,7 @@ def draw_panel_d(fig, gs, long_df, compact=False):
 
     tick_positions = [mi * (n_bins + 0.6) + 0.5 for mi in range(n_methods)]
     ax.set_xticks(tick_positions)
-    ax.set_xticklabels([LABELS[m] for m in METHODS], fontsize=10 * fs,
-                       rotation=25, ha="right")
+    ax.set_xticklabels([LABELS[m] for m in METHODS], fontsize=10 * fs)
     ax.set_xlim(-0.8, positions[-1] + 0.8)
     ax.set_ylabel("SpecSNR (log10(1+SNR))", fontsize=13 * fs)
     ax.set_ylim(0, y_max + 0.45)
@@ -941,7 +1067,8 @@ def render_stitched(long_df, spectra):
     Row 1: Panel B (2 列, 每列 = 1/3 图宽, 即 B = 2×C/D) | Panel C/D (1 列 = 1/3 图宽)
     → 每行三列等宽, 图宽与 plot_massspecgym_figure_5Da 一致 (17.5)。"""
     fig = plt.figure(figsize=(FIG_WIDTH, FIG_HEIGHT), facecolor="white")
-    gs = fig.add_gridspec(2, 1, height_ratios=[1.0, 1.25],
+    # Row 0 (Panel A) 压缩 20% (1.0→0.8), 省出的高度给 Row 1 (B/C/D)
+    gs = fig.add_gridspec(2, 1, height_ratios=[0.8, 1.45],
                           left=0.035, right=0.995, bottom=0.03, top=0.945,
                           hspace=0.20)
 
@@ -962,8 +1089,9 @@ def render_stitched(long_df, spectra):
 
     # ---- Row 1: B(左, 2 列) | C/D(右) —— B = 2×C/D, 各列等宽 ----
     gs_row1 = gs[1].subgridspec(1, 2, width_ratios=[2.0, 1.0], wspace=0.20)
+    # 谱图行压缩 20% (0.8), 余量给得分阶梯行, 使右侧 2D 结构更大更清晰
     gsB = gs_row1[0].subgridspec(2, 2, wspace=0.14, hspace=0.22,
-                                 height_ratios=[1.0, 1.15])
+                                 height_ratios=[0.8, 1.35])
     draw_panel_b(fig, gsB, long_df, spectra, compact=True)
 
     gsCD = gs_row1[1].subgridspec(2, 1, hspace=0.32)
