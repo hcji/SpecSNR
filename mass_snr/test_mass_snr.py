@@ -3,7 +3,7 @@
 import numpy as np
 import pytest
 
-from mass_snr import calculate_entropy_similarity_with_snr
+from mass_snr import calculate_similarity_with_snr
 
 
 # Check ms_entropy availability
@@ -61,7 +61,7 @@ def _make_library(n: int = 6, with_smiles: bool = False) -> list[dict]:
 def test_returns_expected_keys():
     lib = _make_library(5)
     query = lib[0]["peaks"].copy()
-    r = calculate_entropy_similarity_with_snr(
+    r = calculate_similarity_with_snr(
         query, lib, query_precursor_mz=lib[0]["precursor_mz"]
     )
     expected = {"top_score", "top_index", "top_id", "snr", "mu_w",
@@ -76,7 +76,7 @@ def test_self_match_identified_and_has_positive_snr():
     """A self-match should be correctly identified and yield a positive SNR."""
     lib = _make_library(8)
     query = lib[3]["peaks"].copy()
-    r = calculate_entropy_similarity_with_snr(
+    r = calculate_similarity_with_snr(
         query, lib, query_precursor_mz=lib[3]["precursor_mz"]
     )
     assert r["top_index"] == 3, f"Expected index 3, got {r['top_index']}"
@@ -87,7 +87,7 @@ def test_self_match_identified_and_has_positive_snr():
 def test_scoring_mode_unweighted_entropy():
     lib = _make_library(5)
     query = lib[0]["peaks"].copy()
-    r = calculate_entropy_similarity_with_snr(
+    r = calculate_similarity_with_snr(
         query, lib, query_precursor_mz=lib[0]["precursor_mz"],
         scoring_mode="unweighted_entropy",
     )
@@ -98,7 +98,7 @@ def test_custom_scoring_callable():
     import ms_entropy as me
     lib = _make_library(5)
     query = lib[0]["peaks"].copy()
-    r = calculate_entropy_similarity_with_snr(
+    r = calculate_similarity_with_snr(
         query, lib, query_precursor_mz=lib[0]["precursor_mz"],
         scoring_mode=me.calculate_entropy_similarity,
     )
@@ -114,7 +114,7 @@ def test_simple_array_library():
         intensity = rng.uniform(5, 100, 6)
         lib.append(np.column_stack([mz, intensity]).astype(np.float32))
     query = lib[2].copy()
-    r = calculate_entropy_similarity_with_snr(query, lib)
+    r = calculate_similarity_with_snr(query, lib)
     assert r["n_library"] == 6
     assert "snr" in r
 
@@ -125,7 +125,7 @@ def test_scoring_mode_cosine():
     """Cosine similarity via distance/ package."""
     lib = _make_library(6)
     query = lib[0]["peaks"].copy()
-    r = calculate_entropy_similarity_with_snr(
+    r = calculate_similarity_with_snr(
         query, lib, scoring_mode="cosine"
     )
     assert "snr" in r
@@ -137,7 +137,7 @@ def test_scoring_mode_dot_product():
     """Dot product similarity via distance/ package."""
     lib = _make_library(6)
     query = lib[0]["peaks"].copy()
-    r = calculate_entropy_similarity_with_snr(
+    r = calculate_similarity_with_snr(
         query, lib, scoring_mode="dot_product"
     )
     assert "snr" in r
@@ -148,7 +148,7 @@ def test_scoring_mode_euclidean():
     """Euclidean similarity via distance/ package."""
     lib = _make_library(6)
     query = lib[0]["peaks"].copy()
-    r = calculate_entropy_similarity_with_snr(
+    r = calculate_similarity_with_snr(
         query, lib, scoring_mode="euclidean"
     )
     assert "snr" in r
@@ -159,7 +159,7 @@ def test_scoring_mode_manhattan():
     """Manhattan similarity via distance/ package."""
     lib = _make_library(6)
     query = lib[0]["peaks"].copy()
-    r = calculate_entropy_similarity_with_snr(
+    r = calculate_similarity_with_snr(
         query, lib, scoring_mode="manhattan"
     )
     assert "snr" in r
@@ -171,7 +171,7 @@ def test_distance_method_fingerprint():
     """With SMILES, distance_method should be 'fingerprint'."""
     lib = _make_library(5, with_smiles=True)
     query = lib[0]["peaks"].copy()
-    r = calculate_entropy_similarity_with_snr(
+    r = calculate_similarity_with_snr(
         query, lib, query_precursor_mz=lib[0]["precursor_mz"]
     )
     assert r["distance_method"] == "fingerprint"
@@ -184,7 +184,7 @@ def test_distance_method_fallback():
     """Without SMILES, distance_method should fall back to 1 - similarity."""
     lib = _make_library(5, with_smiles=False)
     query = lib[0]["peaks"].copy()
-    r = calculate_entropy_similarity_with_snr(
+    r = calculate_similarity_with_snr(
         query, lib, query_precursor_mz=lib[0]["precursor_mz"]
     )
     assert r["distance_method"] == "1_minus_similarity"
@@ -198,7 +198,7 @@ def test_distance_method_fallback():
 def test_empty_library_raises():
     query = np.array([[100.0, 50.0]], dtype=np.float32)
     with pytest.raises(ValueError, match="at least 2"):
-        calculate_entropy_similarity_with_snr(query, [])
+        calculate_similarity_with_snr(query, [])
 
 
 def test_single_entry_raises():
@@ -206,14 +206,14 @@ def test_single_entry_raises():
     lib = [{"id": "X", "precursor_mz": 100.0,
             "peaks": np.array([[100.0, 40.0]], dtype=np.float32)}]
     with pytest.raises(ValueError, match="at least 2"):
-        calculate_entropy_similarity_with_snr(query, lib)
+        calculate_similarity_with_snr(query, lib)
 
 
 def test_bad_scoring_name_raises():
     lib = _make_library(3)
     query = lib[0]["peaks"].copy()
     with pytest.raises(ValueError, match="Unknown scoring_mode"):
-        calculate_entropy_similarity_with_snr(
+        calculate_similarity_with_snr(
             query, lib, query_precursor_mz=lib[0]["precursor_mz"],
             scoring_mode="bad_name",
         )
@@ -231,10 +231,10 @@ def test_higher_snr_for_better_separation():
     query_marginal[:, 0] += rng.normal(0, 0.5, query_marginal.shape[0])
     query_marginal = query_marginal.astype(np.float32)
 
-    r_clear = calculate_entropy_similarity_with_snr(
+    r_clear = calculate_similarity_with_snr(
         query_clear, lib, query_precursor_mz=lib[2]["precursor_mz"]
     )
-    r_marg = calculate_entropy_similarity_with_snr(
+    r_marg = calculate_similarity_with_snr(
         query_marginal, lib, query_precursor_mz=lib[5]["precursor_mz"]
     )
 
@@ -248,10 +248,10 @@ def test_lambda_is_deprecated_and_ignored():
     """lambda_ is deprecated — changing it should NOT affect SNR."""
     lib = _make_library(8)
     query = lib[0]["peaks"].copy()
-    r_low = calculate_entropy_similarity_with_snr(
+    r_low = calculate_similarity_with_snr(
         query, lib, query_precursor_mz=lib[0]["precursor_mz"], lambda_=2.0,
     )
-    r_high = calculate_entropy_similarity_with_snr(
+    r_high = calculate_similarity_with_snr(
         query, lib, query_precursor_mz=lib[0]["precursor_mz"], lambda_=20.0,
     )
     # lambda_ is ignored → SNRs must be equal

@@ -114,7 +114,10 @@ def compute_structural_noise(
     Returns:
         Float — the expected structural risk level.
     """
-    return float(np.dot(weights, risk))
+    # np.sum(a * b) instead of np.dot: BLAS dot on 1-D arrays aborts the
+    # interpreter in some environments (delay-load failure) once n grows.
+    return float(np.sum(np.asarray(weights, dtype=np.float64)
+                        * np.asarray(risk, dtype=np.float64)))
 
 
 # =====================================================================
@@ -274,7 +277,8 @@ def weighted_sem_snr(
         snr_max: Upper saturation bound for SNR (default 1000.0).
             SNR ∈ [0, snr_max).  Values well below snr_max are
             minimally affected; extreme values approach snr_max
-            asymptotically.
+            asymptotically.  ``None`` disables saturation entirely and
+            returns the raw (uncapped) SNR.
 
     Returns:
         dict with keys:
@@ -336,7 +340,11 @@ def weighted_sem_snr(
     #    f(x) = SNR_MAX * x / (x + SNR_MAX)
     #    For x << SNR_MAX:  f(x) ≈ x       (minimal change)
     #    For x → ∞:         f(x) → SNR_MAX (bounded)
-    snr = snr_max * snr_raw / (snr_raw + snr_max)
+    #    snr_max=None keeps the raw (uncapped) value.
+    if snr_max is None:
+        snr = snr_raw
+    else:
+        snr = snr_max * snr_raw / (snr_raw + snr_max)
 
     return {
         # ── Backward-compatible keys ──
@@ -362,3 +370,216 @@ def weighted_sem_snr(
         "alpha": alpha,
         "snr_max": snr_max,
     }
+
+
+# =====================================================================
+# Permutation p-value: top-1 removed + shuffled structures
+# =====================================================================
+def _structural_distance_matrix(fingerprints, scores, valid_mask):
+    """Pairwise 1 - Tanimoto distances with a score-based fallback.
+
+    ``fingerprints`` is a sequence of length n (row 0 = real target); entries
+    may be None.  Pairs involving a candidate without a structure fall back
+    to ``1 - score`` of the other side, matching the convention used by the
+    matching scripts.
+    """
+    n = len(fingerprints)
+    first = next((f for f in fingerprints if f is not None), None)
+    if first is None:
+        raise ValueError("candidate_fingerprints contains no usable structure")
+    n_bits = int(np.asarray(first).ravel().size)
+    F = np.zeros((n, n_bits), dtype=np.float32)
+    valid = np.zeros(n, dtype=bool)
+    for i, f in enumerate(fingerprints):
+        if f is not None:
+            F[i] = np.asarray(f, dtype=np.float32).ravel()
+            valid[i] = True
+    valid &= np.asarray(valid_mask, dtype=bool)
+
+    # einsum instead of matmul: avoids BLAS (some environments abort on
+    # float32 matmul) and the matrices are small in practice.
+    inter = np.einsum("ik,jk->ij", F, F, optimize=False)
+    pop = F.sum(axis=1)
+    union = pop[:, None] + pop[None, :] - inter
+    with np.errstate(divide="ignore", invalid="ignore"):
+        D = 1.0 - inter / union
+    D[~np.isfinite(D)] = 1.0
+    D = np.clip(D, 0.0, 1.0)
+
+    scores = np.asarray(scores, dtype=np.float64).ravel()
+    fallback = 1.0 - scores[None, :]
+    bad = ~(valid[:, None] & valid[None, :])
+    D[bad] = np.broadcast_to(fallback, (n, n))[bad]
+    return D, valid
+
+
+def _pvalue_result(p, n_perm, n_ge, null, return_null, reason=None):
+    """Assemble the p-value fields returned by the estimator."""
+    null = np.asarray(null, dtype=np.float64)
+    out = {
+        "p_value": float(p),
+        "p_value_method": "top1_removed_shuffle",
+        "p_value_n_perm": int(n_perm),
+        "p_value_n_ge": int(n_ge),
+        "p_value_null_mean": float(np.mean(null)) if null.size else float("nan"),
+        "p_value_null_median": float(np.median(null)) if null.size else float("nan"),
+        "p_value_null_p95": float(np.percentile(null, 95)) if null.size else float("nan"),
+    }
+    if return_null:
+        out["p_value_null"] = null
+    if reason is not None:
+        out["p_value_reason"] = reason
+    return out
+
+
+def estimate_pvalue_top1_removed(
+    s_target: float,
+    background_scores: np.ndarray,
+    real_snr: float,
+    candidate_fingerprints=None,
+    pairwise_distances=None,
+    valid_mask=None,
+    target_index: int = 0,
+    n_perm: int = 100,
+    gamma: float = 2.0,
+    alpha: float = 10.0,
+    snr_max: float = 1000.0,
+    use_raw_snr: bool = True,
+    eps: float = 1e-12,
+    seed=None,
+    return_null: bool = False,
+) -> dict:
+    """One-sided permutation p-value for a real S3NR value.
+
+    Null model ("top-1 removed + shuffled"):
+      1. remove the real top-1 candidate from the candidate set;
+      2. the best remaining candidate (2nd best score) becomes the target;
+      3. the structure labels of the remaining candidates are shuffled;
+      4. S3NR is recomputed; repeated ``n_perm`` times.
+
+    By default (``use_raw_snr=True``) both the observed and the null S3NR
+    are computed **without** the soft saturation cap.  This avoids p = 1
+    ties caused by real and null values both hitting ``snr_max`` (1000).
+    Pass ``use_raw_snr=False`` for the previous saturated behaviour.
+
+    The p-value is ``p = (1 + #{null >= real_snr}) / (n_perm + 1)``.
+    ``candidate_fingerprints`` / ``pairwise_distances`` must cover the full
+    candidate set in its original order; ``background_scores`` are the scores
+    of all candidates except the real top-1, in that same order.
+    ``target_index`` tells where the real top-1 sits (default 0).
+
+    Args:
+        s_target: Score of the real top-1 candidate.
+        background_scores: 1D scores of the other candidates (original order,
+            excluding the target).
+        real_snr: S3NR of the real top-1 (already computed).  With
+            ``use_raw_snr=True`` this value is **recomputed internally** from
+            the uncapped statistic, so callers do not need to pass a raw
+            value; with ``use_raw_snr=False`` it is used as given.
+        candidate_fingerprints: Sequence of n binary fingerprints in original
+            order; None entries denote candidates without a usable structure.
+        pairwise_distances: Optional (n, n) structural distance matrix.
+        valid_mask: Optional boolean mask of usable structures.
+        target_index: Index of the real top-1 in the full candidate order
+            (default 0).
+        n_perm: Number of shuffles (default 100).
+        gamma, alpha, snr_max, eps: S3NR parameters (same defaults as
+            :func:`weighted_sem_snr`).  ``snr_max`` is used only when
+            ``use_raw_snr=False``.
+        use_raw_snr: Use uncapped S3NR for the observed value and the null
+            (default True).  Set False to reproduce the old saturated test.
+        seed: Optional RNG seed.
+        return_null: Include the raw null SNR array in the result.
+
+    Returns:
+        dict with ``p_value``, ``p_value_method``, ``p_value_n_perm``,
+        ``p_value_n_ge``, ``p_value_null_mean/median/p95``; ``p_value_null``
+        when ``return_null``; ``p_value_reason`` when the p-value is NaN.
+    """
+    bg = np.asarray(background_scores, dtype=np.float64).ravel()
+    real_snr = float(real_snr)
+    if not use_raw_snr and not np.isfinite(real_snr):
+        raise ValueError("real_snr must be finite")
+    if bg.size < 2:
+        return _pvalue_result(np.nan, n_perm, 0, np.empty(0), return_null,
+                              reason="fewer than 2 remaining candidates")
+    if int(n_perm) < 1:
+        return _pvalue_result(np.nan, n_perm, 0, np.empty(0), return_null,
+                              reason="n_perm must be >= 1")
+    n = bg.size + 1
+    target_index = int(target_index)
+    if not (0 <= target_index < n):
+        raise ValueError("target_index must be in [0, %d), got %d"
+                         % (n, target_index))
+
+    scores_all = np.insert(bg, target_index, float(s_target))
+    if pairwise_distances is not None:
+        D = np.asarray(pairwise_distances, dtype=np.float64)
+        if D.ndim != 2 or D.shape != (n, n):
+            raise ValueError("pairwise_distances must be (%d, %d), got %s"
+                             % (n, n, D.shape))
+        D = np.clip(np.nan_to_num(D, nan=1.0, posinf=1.0, neginf=0.0), 0.0, 1.0)
+        if valid_mask is None:
+            valid = np.ones(n, dtype=bool)
+        else:
+            valid = np.asarray(valid_mask, dtype=bool).ravel()
+            if valid.size != n:
+                raise ValueError("valid_mask must have length %d" % n)
+    else:
+        if candidate_fingerprints is None:
+            raise ValueError("candidate_fingerprints or pairwise_distances "
+                             "is required for p-value estimation")
+        fps = list(candidate_fingerprints)
+        if len(fps) != n:
+            raise ValueError("candidate_fingerprints must contain %d rows "
+                             "(target + backgrounds), got %d" % (n, len(fps)))
+        if valid_mask is None:
+            mask = np.ones(n, dtype=bool)
+        else:
+            mask = np.asarray(valid_mask, dtype=bool).ravel()
+            if mask.size != n:
+                raise ValueError("valid_mask must have length %d" % n)
+        scores_all = np.insert(bg, target_index, float(s_target))
+        D, valid = _structural_distance_matrix(fps, scores_all, mask)
+
+    keep = np.array([i for i in range(n) if i != target_index], dtype=int)
+
+    if use_raw_snr:
+        # Recompute the observed S3NR without the saturation cap so that the
+        # comparison is on the same scale as the raw null.  ``keep`` is in
+        # ascending original order, matching ``bg``.
+        real_snr = float(weighted_sem_snr(
+            float(s_target), bg, D[target_index, keep],
+            gamma=gamma, alpha=alpha, snr_max=None, eps=eps,
+        )["snr_raw"])
+        if not np.isfinite(real_snr):
+            raise ValueError("recomputed raw real_snr must be finite")
+
+    rem_scores = scores_all[keep]
+    D_rem = D[np.ix_(keep, keep)]
+    valid_rem = valid[keep]
+    t = int(np.argmax(rem_scores))
+    bg_idx = np.array([j for j in range(rem_scores.size) if j != t], dtype=int)
+    valid_pos = np.flatnonzero(valid_rem)
+    if valid_pos.size == 0:
+        return _pvalue_result(np.nan, n_perm, 0, np.empty(0), return_null,
+                              reason="no usable structures among remaining candidates")
+
+    rng = np.random.default_rng(seed)
+    null = np.empty(int(n_perm), dtype=np.float64)
+    for k in range(int(n_perm)):
+        lab = np.arange(bg.size)
+        lab[valid_pos] = valid_pos[rng.permutation(valid_pos.size)]
+        row = D_rem[lab[t], lab]
+        null[k] = weighted_sem_snr(
+            rem_scores[t], rem_scores[bg_idx], row[bg_idx],
+            gamma=gamma, alpha=alpha,
+            snr_max=(None if use_raw_snr else snr_max), eps=eps,
+        )["snr"]
+
+    n_ge = int(np.sum(null >= real_snr))
+    p = (1.0 + n_ge) / (int(n_perm) + 1.0)
+    out = _pvalue_result(p, n_perm, n_ge, null, return_null)
+    out["p_value_snr_mode"] = "raw" if use_raw_snr else "saturated"
+    out["p_value_real_snr"] = float(real_snr)
+    return out

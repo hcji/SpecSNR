@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Demo: calculate_entropy_similarity_with_snr"""
+"""Demo: calculate_similarity_with_snr"""
 
 import numpy as np
-from mass_snr import calculate_entropy_similarity_with_snr
+from mass_snr import calculate_similarity_with_snr
 
 
 def main():
@@ -27,7 +27,7 @@ def main():
     # ---- Sub-case 1: Query ≈ Caffeine ----
     print("\n--- Query ≈ Caffeine (clear match) ---")
     query_caff = np.array([[138.0, 88.0], [195.0, 68.0]], dtype=np.float32)
-    r = calculate_entropy_similarity_with_snr(
+    r = calculate_similarity_with_snr(
         query_caff, library, query_precursor_mz=195.0
     )
     print(f"  Top: {r['top_id']}, score={r['top_score']:.4f}, "
@@ -36,7 +36,7 @@ def main():
     # ---- Sub-case 2: Query ≈ Ibuprofen (unweighted_entropy scoring) ----
     print("\n--- Query ≈ Ibuprofen (unweighted_entropy scoring_mode) ---")
     query_ibu = np.array([[119.0, 32.0], [161.0, 78.0]], dtype=np.float32)
-    r = calculate_entropy_similarity_with_snr(
+    r = calculate_similarity_with_snr(
         query_ibu, library, query_precursor_mz=206.0,
         scoring_mode="unweighted_entropy",
     )
@@ -45,7 +45,7 @@ def main():
 
     # ---- Sub-case 3: Cosine scoring mode ----
     print("\n--- Query ≈ Caffeine (cosine scoring_mode) ---")
-    r = calculate_entropy_similarity_with_snr(
+    r = calculate_similarity_with_snr(
         query_caff, library, query_precursor_mz=195.0, scoring_mode="cosine",
     )
     print(f"  Top: {r['top_id']}, score={r['top_score']:.4f}, "
@@ -54,7 +54,7 @@ def main():
     # ---- Sub-case 4: Ambiguous query ----
     print("\n--- Ambiguous query (no clear match) ---")
     query_ambig = np.array([[120.0, 50.0], [160.0, 60.0]], dtype=np.float32)
-    r = calculate_entropy_similarity_with_snr(
+    r = calculate_similarity_with_snr(
         query_ambig, library, query_precursor_mz=160.0,
     )
     print(f"  Top: {r['top_id']}, score={r['top_score']:.4f}, "

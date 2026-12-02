@@ -3,6 +3,11 @@ Molecular fingerprint helpers (optional RDKit dependency).
 
 Provides Tanimoto-distance computation from SMILES for chemical
 distance estimation. Falls back gracefully when RDKit is absent.
+
+The 2D fingerprints below are exposed through the public API's
+``fp_type`` parameter with ``"morgan"`` as the default.  For the 3D
+descriptors used in the fingerprint-comparison analysis (RDF and E3FP),
+see ``scripts/fingerprint_descriptors.py``.
 """
 
 from __future__ import annotations
@@ -57,9 +62,18 @@ def smiles_to_fp(smiles: str, fp_type: str = "morgan",
 
 
 def tanimoto_similarity(fp_a: np.ndarray, fp_b: np.ndarray) -> float:
-    """Tanimoto = |A∩B| / |A∪B|"""
-    intersection = float(np.dot(fp_a, fp_b))
-    union = float(np.sum(fp_a) + np.sum(fp_b) - intersection)
+    """Tanimoto = |A∩B| / |A∪B|
+
+    The intersection avoids ``np.dot`` (BLAS dot aborts the interpreter in
+    some environments); integer fingerprints use a bitwise AND.
+    """
+    a = np.asarray(fp_a)
+    b = np.asarray(fp_b)
+    if np.issubdtype(a.dtype, np.integer) and np.issubdtype(b.dtype, np.integer):
+        intersection = float(np.count_nonzero(a & b))
+    else:
+        intersection = float(np.sum(a.astype(np.float64) * b.astype(np.float64)))
+    union = float(np.sum(a)) + float(np.sum(b)) - intersection
     return intersection / union if union > 0 else 0.0
 
 

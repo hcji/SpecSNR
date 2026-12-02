@@ -1,16 +1,17 @@
 #!/usr/bin/env python3
 """
-MassSNR — Entropy Similarity with Structural Specificity Confidence (S³NR)
+MassSNR — Spectral Similarity with Structural Specificity Confidence (S³NR)
 ===========================================================================
 
 Single-function API for searching an unknown query spectrum against
 a reference library via ms_entropy or the distance/ package, then
-computing a calibrated confidence score (S³NR) for the top-1 hit.
+computing a calibrated confidence score (S³NR) for the top-1 hit and,
+optionally, a permutation p-value.
 
 Quick Start
 -----------
 >>> import numpy as np
->>> from mass_snr import calculate_entropy_similarity_with_snr
+>>> from mass_snr import calculate_similarity_with_snr
 >>>
 >>> query = np.array([[150.0, 100.0], [200.0, 50.0]], dtype=np.float32)
 >>> library = [
@@ -19,7 +20,7 @@ Quick Start
 ...     {"id": "B", "precursor_mz": 300.0,
 ...      "peaks": np.array([[300.0, 80.0], [350.0, 30.0]], dtype=np.float32)},
 ... ]
->>> result = calculate_entropy_similarity_with_snr(query, library)
+>>> result = calculate_similarity_with_snr(query, library)
 >>> print(f"Best: {result['top_id']}, SNR={result['snr']:.2f}, "
 ...       f"conf={result['confidence_level']}")
 """
@@ -28,7 +29,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from ._core import weighted_sem_snr as _compute_snr
+from ._core import estimate_pvalue_top1_removed, weighted_sem_snr as _compute_snr
 
 # ---------------------------------------------------------------------
 # Spectral similarity module (from sibling distance/ package)
@@ -213,9 +214,66 @@ def _estimate_distances(
 
 
 # =====================================================================
+# Fingerprints for the permutation p-value
+# =====================================================================
+def _library_fingerprints(library_spectra, fp_type="morgan", fp_radius=2,
+                          fp_nbits=2048):
+    """Compute fingerprints for every library entry.
+
+    Returns ``(fingerprints, reason)``.  ``fingerprints`` is a list of
+    ``np.uint8`` arrays / ``None`` (invalid or missing SMILES), or ``None``
+    when p-value estimation is not possible; ``reason`` explains why.
+    """
+    if not library_spectra or not all(isinstance(e, dict) for e in library_spectra):
+        return None, ("p-value estimation requires dict library entries "
+                      "with 'smiles'")
+    if not all("smiles" in e for e in library_spectra):
+        return None, ("p-value estimation requires a 'smiles' key in every "
+                      "library entry")
+    try:
+        from ._fingerprint import _rdkit, smiles_to_fp
+        _rdkit()
+    except ImportError:
+        return None, "RDKit is required for p-value estimation"
+
+    cache: dict[str, np.ndarray | None] = {}
+    fps = []
+    for entry in library_spectra:
+        smi = entry.get("smiles", "")
+        if smi not in cache:
+            try:
+                cache[smi] = smiles_to_fp(smi, fp_type=fp_type,
+                                          radius=fp_radius,
+                                          n_bits=fp_nbits).astype(np.uint8)
+            except Exception:
+                cache[smi] = None
+        fps.append(cache[smi])
+    if all(f is None for f in fps):
+        return None, "no valid SMILES for p-value estimation"
+    return fps, None
+
+
+def _unavailable_pvalue_fields(n_perm, reason, return_null):
+    """NaN p-value fields used when the null cannot be computed."""
+    out = {
+        "p_value": float("nan"),
+        "p_value_method": "top1_removed_shuffle",
+        "p_value_n_perm": int(n_perm),
+        "p_value_n_ge": 0,
+        "p_value_null_mean": float("nan"),
+        "p_value_null_median": float("nan"),
+        "p_value_null_p95": float("nan"),
+        "p_value_reason": reason or "p-value not available",
+    }
+    if return_null:
+        out["p_value_null"] = np.empty(0, dtype=np.float64)
+    return out
+
+
+# =====================================================================
 # Main public API
 # =====================================================================
-def calculate_entropy_similarity_with_snr(
+def calculate_similarity_with_snr(
     query_peaks: np.ndarray,
     library_spectra: list,
     query_precursor_mz: float = None,
@@ -227,6 +285,11 @@ def calculate_entropy_similarity_with_snr(
     fp_type: str = "morgan",
     fp_radius: int = 2,
     fp_nbits: int = 2048,
+    estimate_p_value: bool = False,
+    n_permutations: int = 100,
+    p_value_seed=None,
+    return_p_value_null: bool = False,
+    p_value_use_raw_snr: bool = True,
     **scoring_kwargs,
 ) -> dict:
     """Compute similarity + S³NR confidence for a query spectrum.
@@ -296,6 +359,18 @@ def calculate_entropy_similarity_with_snr(
             "topological", "atompair").
         fp_radius: Morgan fingerprint radius.
         fp_nbits: Morgan fingerprint bit length.
+        estimate_p_value: If True, also estimate a one-sided permutation
+            p-value for the top-1 S³NR with the "top-1 removed + shuffled"
+            null (default False).  Requires valid SMILES for the library
+            entries and RDKit.
+        n_permutations: Number of structure shuffles for the null
+            (default 100).
+        p_value_seed: Optional RNG seed for reproducible p-values.
+        return_p_value_null: Include the raw null SNR array in the result.
+        p_value_use_raw_snr: Use the uncapped (raw) S³NR for the observed
+            value and the permutation null (default True).  This avoids the
+            p=1 ties produced when both real and null hit the 1000 cap.  Set
+            False to reproduce the old saturated p-values.
         **scoring_kwargs: Additional kwargs passed to the scoring function
             (only used for ms_entropy-based or custom callable scoring).
 
@@ -305,7 +380,8 @@ def calculate_entropy_similarity_with_snr(
         - top_index (int): Index of the best match in library_spectra.
         - top_id (str or None): Identifier of the best match.
         - top_precursor_mz (float or None): Precursor m/z of the best match.
-        - snr (float): Robust Structural Specificity SNR.
+        - snr (float): Robust Structural Specificity SNR (soft-capped at 1000).
+        - snr_raw (float): Uncapped S³NR before soft saturation.
         - mu_w (float): Background mean score.
         - n_eff (float): No longer computed (always None).
         - se_w (float): Expected structural risk (noise).
@@ -316,6 +392,14 @@ def calculate_entropy_similarity_with_snr(
         - distance_method (str): "fingerprint" or "1_minus_similarity".
         - distance_warning (str or None): Caveats about distance estimates.
         - estimated_distances (np.ndarray): The distance vector used.
+        - p_value (float): One-sided permutation p-value (only when
+          ``estimate_p_value=True``); NaN if it cannot be estimated.
+        - p_value_method (str): "top1_removed_shuffle".
+        - p_value_n_perm (int): Number of shuffles.
+        - p_value_n_ge (int): Number of null SNRs >= the real SNR.
+        - p_value_null_mean / _median / _p95 (float): Null SNR summary.
+        - p_value_null (np.ndarray): Raw null SNRs (when requested).
+        - p_value_reason (str): Why p_value is NaN (when it is).
 
     Raises:
         ImportError: If required dependencies are not installed.
@@ -324,7 +408,7 @@ def calculate_entropy_similarity_with_snr(
     Examples
     --------
     >>> import numpy as np
-    >>> from mass_snr import calculate_entropy_similarity_with_snr
+    >>> from mass_snr import calculate_similarity_with_snr
     >>>
     >>> # Query spectrum
     >>> query = np.array([[150.0, 100.0], [200.0, 50.0]], dtype=np.float32)
@@ -338,16 +422,14 @@ def calculate_entropy_similarity_with_snr(
     ... ]
     >>>
     >>> # Search + SNR confidence
-    >>> result = calculate_entropy_similarity_with_snr(query, library)
+    >>> result = calculate_similarity_with_snr(query, library)
     >>> print(f"Best match: {result['top_id']}")
     >>> print(f"SNR: {result['snr']:.2f}")
     >>> print(f"Confidence: {result['confidence_level']}")
     """
-    try:
-        import ms_entropy as _me
-    except ImportError:
-        raise ImportError("ms_entropy is required. Install: pip install ms_entropy")
-
+    # ms_entropy is imported lazily: only "entropy"/"unweighted_entropy"
+    # scoring and the FlashEntropySearch path need it.  Distance/ scoring
+    # modes work without ms_entropy.
     n_library = len(library_spectra)
     if n_library < 2:
         raise ValueError(f"Need at least 2 library entries, got {n_library}")
@@ -530,6 +612,21 @@ def calculate_entropy_similarity_with_snr(
     bg_scores = all_scores[bg_mask]
     bg_distances = distances[bg_mask]
 
+    # Optional: fingerprints (original candidate order) for the
+    # "top-1 removed + shuffled" permutation p-value.
+    fps_all = None
+    pvalue_reason = None
+    if estimate_p_value:
+        fps_all, pvalue_reason = _library_fingerprints(
+            library_spectra, fp_type=fp_type, fp_radius=fp_radius,
+            fp_nbits=fp_nbits,
+        )
+        if fps_all is not None and fps_all[top_index] is None:
+            fps_all = None
+            pvalue_reason = ("the top-1 structure is unavailable; "
+                             "cannot estimate a p-value")
+
+    pvalue_fields = {}
     try:
         snr_result = _compute_snr(
             s_target=top_score,
@@ -539,15 +636,37 @@ def calculate_entropy_similarity_with_snr(
             variance_mode=variance_mode,
         )
         snr_value = snr_result["snr"]
+        snr_raw_value = snr_result["snr_raw"]
         mu_w = snr_result["mu_w"]
         n_eff = snr_result["n_eff"]
         se_w = snr_result["se_w"]
     except ValueError:
         # Edge case: degenerate background (all scores identical)
         snr_value = 0.0
+        snr_raw_value = 0.0
         mu_w = float(np.mean(bg_scores)) if len(bg_scores) > 0 else 0.0
         n_eff = 1.0
         se_w = float("inf")
+
+    if estimate_p_value:
+        if fps_all is not None:
+            pvalue_fields = estimate_pvalue_top1_removed(
+                s_target=top_score,
+                background_scores=bg_scores,
+                real_snr=(snr_raw_value if p_value_use_raw_snr
+                          else snr_value),
+                candidate_fingerprints=fps_all,
+                target_index=top_index,
+                n_perm=n_permutations,
+                seed=p_value_seed,
+                return_null=return_p_value_null,
+                use_raw_snr=p_value_use_raw_snr,
+            )
+        else:
+            pvalue_fields = _unavailable_pvalue_fields(
+                n_permutations, pvalue_reason or "SNR computation failed",
+                return_p_value_null,
+            )
 
     # ================================================================
     # Confidence heuristics (S³NR robust scale)
@@ -562,12 +681,13 @@ def calculate_entropy_similarity_with_snr(
         confidence_level = "low"
         is_confident = False
 
-    return {
+    result = {
         "top_score": top_score,
         "top_index": top_index,
         "top_id": top_id,
         "top_precursor_mz": top_pmz,
         "snr": snr_value,
+        "snr_raw": snr_raw_value,
         "mu_w": mu_w,
         "n_eff": n_eff,
         "se_w": se_w,
@@ -579,3 +699,21 @@ def calculate_entropy_similarity_with_snr(
         "distance_warning": dist_warning,
         "estimated_distances": distances,
     }
+    result.update(pvalue_fields)
+    return result
+
+
+# ---------------------------------------------------------------------
+# Deprecated alias (the API supports any scoring mode, not only entropy)
+# ---------------------------------------------------------------------
+def calculate_entropy_similarity_with_snr(*args, **kwargs):
+    """Deprecated alias of :func:`calculate_similarity_with_snr`."""
+    import warnings
+    warnings.warn(
+        "calculate_entropy_similarity_with_snr is deprecated because entropy "
+        "is only one of the supported scoring modes; use "
+        "calculate_similarity_with_snr instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return calculate_similarity_with_snr(*args, **kwargs)

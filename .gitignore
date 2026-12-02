@@ -12,14 +12,9 @@ Thumbs.db
 
 # ── Raw datasets & regenerable intermediates (not distributed) ──────────
 # See README.md "Data notes" for details.
-data/GNPS/
-data/MassSpecGym/MassSpecGym1.5.tsv
-analysis/MassSpecGym_5Da/
-analysis/CASMI_InSilicon/_cache/
-analysis/CASMI_InSilicon/figure_output/
-analysis/GNPS_deepmass/figure_output/
-analysis/GNPS_deepmass/fingerprint_cache.pkl
-analysis/GNPS_deepmass/GNPS-pseudo.mgf
-analysis/GNPS_vs_NIST23/nist_index.pkl
-analysis/GNPS_vs_NIST23/nist_metadata_cache.pkl
-analysis/GNPS_vs_NIST23/overlap_spectra.pkl
+data/*
+analysis/*
+revision/*.pdf
+revision/*.csv
+revision/*.png
+revision/_fingerprint_cache
